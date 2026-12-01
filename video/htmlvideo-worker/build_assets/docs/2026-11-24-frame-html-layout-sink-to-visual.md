@@ -27,7 +27,7 @@ frame-html 逐 worker 官方 `thinking_tokens`:01=17,494 / 05=34,766 / 02=38,357
 | 层 | 内容 | 估占比 | 性质 | 处理归属 |
 |---|---|---|---|---|
 | ① 重算已定全局 token | 字体/配色/缓动,`_design.md` 已定死(hex/cqw/ease)却仍在想 | ~30% | **纯浪费** | 归 frame-html worker 纪律(本方案**不做**)|
-| ② 把 F*.md 散文 → 精确坐标/tween | "scorecard 缩成一个 pill"→ 具体 `data-*`、scale、grid 位置 | ~30% | **真·决策,高放大率** | **本方案主体:上移 visual** |
+| ② 把 F*.md 散文 → 精确坐标/tween | "scorecard 缩成一个 pill"→ 具体 `data-`*、scale、grid 位置 | ~30% | **真·决策,高放大率** | **本方案主体:上移 visual** |
 | ③ 在 thinking 里起草整段 CSS/HTML/JS + 自我审查 | `<div class="clip">…`、`.f07-brand-inner: flex column…` | ~40% | 违约(合同明令"代码只在 Write/Edit 参数里") | 分级 cap / skeleton 补全(方案2,**不做**)|
 
 > ①②③ 占比是从 thinking 采样估的,非精确度量;但 ② 的存在和方向是硬的:visual 契约(`visual-design.md` L70/L86/L146)明文「**never write px / scale / shadow recipes (the worker writes those)**」——这是我方的设计决策把「具体值」留到了 frame-html thinking。
@@ -39,6 +39,7 @@ frame-html 逐 worker 官方 `thinking_tokens`:01=17,494 / 05=34,766 / 02=38,357
 **目标**:把「每帧元素的精确布局 + 动效数值」从 frame-html thinking 上移到 visual 产出,**用可读散文承载**;frame-html 关键路径 999s → ~160s(投影),visual 关键路径 70s → ~90–120s(仅 +1–2K thinking)。
 
 **非目标(本方案不做,做进兄弟方案)**:
+
 - ①「worker 用已 inline 的具体全局值、禁重推导」→ frame-html worker 纪律(方案2 前的低成本项)。
 - ③「thinking 里不起草代码」→ 分级 cap + skeleton 补全(方案2)。
 - 确定性代码生成器(路径 B,见 §5)→ 架构级,单独设计。
@@ -48,12 +49,14 @@ frame-html 逐 worker 官方 `thinking_tokens`:01=17,494 / 05=34,766 / 02=38,357
 ### D1:visual 只下称「值」,不下称「代码」;且产「可读散文」
 
 项目已有硬教训(见 [[htmlvideo-frame-html-visual-p0p1-progress]]):**确定性下沉要产「可读散文」,不是裸 YAML**。所以 visual 的新产出是**逐帧 layout ledger——自然语言 + 表格,带精确数值**,不是结构化 schema。理由:
+
 - visual 是低放大率 spec 写手,写散文顺手;一旦逼它写 YAML/JSON,错误率和 thinking 都会反升。
 - frame-html 是誊写方,给「散文里嵌精确值」它最容易照抄;给嵌套 YAML 它反要二次解析。
 
 ### D2:新增的 concrete 值 = 场景级元素表 + tween 表,不越界到 CSS/JS
 
 visual 多写两类(见 §6 字段),**不下笔任何 CSS 选择器 / JS 语句 / GSAP API**——那仍是 frame-html 的职责:
+
 1. **元素表**:本帧有哪些 invented 元素,各自的语义 + 位置(命名区/`x%, y%`)+ 尺寸(`cqw`)+ 颜色(直接引用 `_design.md` 的 role)→ 序。
 2. **tween 表**:逐场景哪个元素动、from→to 数值、ease(引用 motion grammar 名字)、时长(引用 scene 窗口)、挂哪个 `sceneN` label。
 
@@ -97,6 +100,7 @@ visual 多写两类(见 §6 字段),**不下笔任何 CSS 选择器 / JS 语句 
 ```
 
 约束:
+
 - `place`/`size` 给数值或命名区(套用 `visual-design.md` 的 Layout 词汇 + `_design.md` 的 role),**不写 px-precision 的任意值,不写 CSS 属性名**(`opacity 0→1` 是语义,不是 `style` 语句)。
 - `color` 只引用 `_design.md` role 名(cream/ink/coral/lime/sky/mint/lavender/violet/yellow/peach/shadow)。
 - `ease`/`dur` 引用 motion grammar 与 scene 窗口(scene window 已在 Scene 行,ledger 不复算)。
@@ -161,7 +165,7 @@ docs/2026-11-24-frame-html-layout-sink-to-visual.md  # 本设计文档
 
 1. **env 默认 OFF,非 ON**。§7 L-1 写「默认 ON」,但 §9 的「先 A/B 再批量」意味着应默认 OFF 激活式落地。改 `HTMLVIDEO_FRAME_VISUAL_LEDGER` 默认 OFF(driver + gate 一致读;`visual.py _env_on(VISUAL_LEDGER_ENV, default=False)`,gate 只认显式 `1/true/on/yes`)。存量 board 与既有测试(编码旧契约)零扰动;A/B 通过后在 pipeline env 翻 `=1`。
 2. **L-4 是验证测试,非新增内联代码**。ledger 随 frame block 原样进入 `buildDispatchDocs` 的 `## Assigned storyboard block`,无需 `HTMLVIDEO_FRAME_PACKETS_INLINE_LEDGER` 开关。补了 `testDispatchInlinesLedger` 断言。
-3. **L-5 不落 card,只落 `_worker_prompt`**。card(`frame-worker-card.md`)已贴 8000 字节预算(7993B),加词越界;且 L-5 誊写指令已在 `frame_html._worker_prompt` 直接送达 worker(card 是 dispatch 里的第二处内联,冗余)。故 card 原文不动。
+3. **L-5 不落 card,只落** `_worker_prompt`。card(`frame-worker-card.md`)已贴 8000 字节预算(7993B),加词越界;且 L-5 誊写指令已在 `frame_html._worker_prompt` 直接送达 worker(card 是 dispatch 里的第二处内联,冗余)。故 card 原文不动。
 4. gate L-3 只做「存在 + 非空表」的结构校验;color/ease 白名单留在 Python `_diagnose_ledger`(fragment 级),gate 不重复(legacy 路径 gate 是唯一 backstop,但白名单属 nice-to-have)。
 
 测试:248 Py unittest + `node test/test_frame_packets.mjs` 全绿。
