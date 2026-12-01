@@ -49,7 +49,6 @@ from html_utility.create_pipeline import (
     step_init,
     step_render,
     step_storyboard,
-    step_sync_duration,
     step_verify,
 )
 # CUDA调试建议：
@@ -298,10 +297,6 @@ def video_create(payload):
             return _fail(logger, task_id, domain, tv.tts.msg)
         if tv.visual.ret != 0:
             return _fail(logger, task_id, domain, tv.visual.msg)
-
-        r = step_sync_duration(logger, project_dir, task_id)
-        if r.ret != 0:
-            return _fail(logger, task_id, domain, r.msg)
 
         cf = parallel_caption_frames(logger, project_dir, task_id, domain)
         cost_caption = cf.caption.cost
