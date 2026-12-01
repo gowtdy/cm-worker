@@ -195,7 +195,7 @@ function visualGate() {
   const AT = mp.stdout.trim();
   if (mp.stderr.trim()) console.log("  " + mp.stderr.trim().split("\n").join("\n  "));
   console.log("  AT:", AT);
-  const snap = run("npx", ["hyperframes", "snapshot", videodir, "--at", AT], { timeout: 300_000 });
+  const snap = run("npx", ["hyperframes", "snapshot", videodir, "--at", AT, "--no-end", "--describe", "false"], { timeout: 300_000 });
   if (snap.error || snap.status !== 0) {
     console.error(`verify-all: snapshot failed: ${snap.error || combined(snap)}`);
     return 2;

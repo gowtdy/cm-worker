@@ -676,6 +676,142 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
       }
     }
   }
+
+  // --- P1-1 (6b0ad9c1 F1): uncentered_left_50_element ------------------------
+  // Catch absolute-positioned elements placed at `left: 50%` that are clearly
+  // intended to be centered (either width > 50cqw/vw/% so 50%+width overflows
+  // the canvas right edge, or selector carries explicit centering semantics
+  // like center/middle/focal/modal) yet omit both CSS `-50%` translate/margin
+  // and GSAP `xPercent: -50`. Legitimate right-half split columns (e.g.
+  // `.right-col { left: 50%; width: 42cqw }`) and thin center seams (<=4px)
+  // are exempt.
+  {
+    const xPercentCenteredSels = new Set();
+    for (const jm of allJs.matchAll(/\b(?:tl|timeline|gsap)\.(?:set|from|to|fromTo)\s*\(\s*(["'])((?:(?!\1).)+)\1\s*,\s*\{([^}]*)\}/g)) {
+      if (!/\bxPercent\s*:\s*-50\b/.test(jm[3])) continue;
+      for (const part of jm[2].split(",")) {
+        const s = part.trim();
+        if (s) xPercentCenteredSels.add(s);
+      }
+    }
+    // Bridge `#id` <-> `.class` on the same element (e.g. CSS `.f2-frame` centered via `gsap.set("#f2-frame", { xPercent: -50 })`)
+    const bodyOnlyForAlias = tplHtml
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+    const selAliases = new Map();
+    const addAlias = (a, b) => {
+      if (!selAliases.has(a)) selAliases.set(a, new Set());
+      selAliases.get(a).add(b);
+    };
+    for (const tm of bodyOnlyForAlias.matchAll(/<[a-zA-Z][a-zA-Z0-9-]*\b([^>]*)>/g)) {
+      const idM = /\bid\s*=\s*["']([^"']+)["']/i.exec(tm[1]);
+      const clM = /\bclass\s*=\s*["']([^"']+)["']/i.exec(tm[1]);
+      if (!idM || !clM) continue;
+      const idSel = `#${idM[1].trim()}`;
+      for (const c of clM[1].trim().split(/\s+/).filter(Boolean)) {
+        const clSel = `.${c}`;
+        addAlias(idSel, clSel);
+        addAlias(clSel, idSel);
+      }
+    }
+    const isJsCentered = (sel) => {
+      if (xPercentCenteredSels.has(sel)) return true;
+      const al = selAliases.get(sel);
+      if (!al) return false;
+      for (const other of al) {
+        if (xPercentCenteredSels.has(other)) return true;
+      }
+      return false;
+    };
+    const CENTER_NAME_RE = /(?:^|[-_#.])(center|centered|middle|focal|modal)(?:$|[-_])/i;
+    for (const cm of allCss.matchAll(/([#.][A-Za-z_-][A-Za-z0-9_-]*)\s*\{([^{}]+)\}/g)) {
+      const sel = cm[1].trim();
+      const body = cm[2];
+      if (!/\bposition\s*:\s*absolute\b/i.test(body)) continue;
+      if (!/\bleft\s*:\s*50%\s*(?:;|$)/i.test(body)) continue;
+      const thinPx = /\bwidth\s*:\s*([0-9]+(?:\.[0-9]+)?)px\b/i.exec(body);
+      if (thinPx && parseFloat(thinPx[1]) <= 4) continue;
+      const relWidth = /\bwidth\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:cqw|%|vw)\b/i.exec(body);
+      const overflowsRight = relWidth ? parseFloat(relWidth[1]) > 50 : false;
+      const namedCenter = CENTER_NAME_RE.test(sel);
+      if (!overflowsRight && !namedCenter) continue;
+      const hasCssCenter =
+        /\btransform\s*:[^;]*translate(?:X|3d)?\s*\(\s*-50%/i.test(body) ||
+        /\bmargin-left\s*:\s*-/i.test(body);
+      const hasJsCenter = isJsCentered(sel);
+      if (!hasCssCenter && !hasJsCenter) {
+        fail(`"${sel}" has \`position: absolute; left: 50%\` without horizontal centering (\`xPercent: -50\` or CSS \`translate(-50%)\`) — add \`tl.set("${sel}", { xPercent: -50, yPercent: -50 }, 0)\` (uncentered_left_50_element)`);
+      }
+    }
+  }
+
+  // --- P1-1 (6b0ad9c1 F1): aria_hidden_on_content_container ------------------
+  // Putting `aria-hidden="true"` on a large focal card / content container
+  // hides it from `hyperframes check` overlap detection (allowing sibling pills
+  // to collide with the hero card unnoticed).
+  {
+    const wideCssSels = new Set();
+    for (const cm of allCss.matchAll(/([#.][A-Za-z_-][A-Za-z0-9_-]*)\s*\{([^{}]+)\}/g)) {
+      const wm = /\bwidth\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:cqw|%|vw)\b/i.exec(cm[2]);
+      if (wm && parseFloat(wm[1]) >= 25) wideCssSels.add(cm[1].trim());
+    }
+    const bodyMarkup = tplHtml
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+    const ariaRe = /<([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*\baria-hidden\s*=\s*["']true["'][^>]*)>/gi;
+    for (const am of bodyMarkup.matchAll(ariaRe)) {
+      const tag = am[1].toLowerCase();
+      const attrs = am[2];
+      if (tag === "svg" || tag === "path" || tag === "g" || tag === "span" || tag === "img") continue;
+      if (/\bdata-skeleton\s*=\s*["']stage["']/i.test(attrs)) continue;
+      const clsMatch = /\bclass\s*=\s*["']([^"']*)["']/i.exec(attrs);
+      const idMatch = /\bid\s*=\s*["']([^"']*)["']/i.exec(attrs);
+      const classes = clsMatch ? clsMatch[1].trim().split(/\s+/).filter(Boolean) : [];
+      if (classes.includes("bg")) continue;
+      const isWide =
+        (idMatch && wideCssSels.has(`#${idMatch[1]}`)) ||
+        classes.some((c) => wideCssSels.has(`.${c}`));
+      if (!isWide) continue;
+      // Extract inner slice up to matching closing tag to check for child elements
+      const start = am.index + am[0].length;
+      const innerRe = new RegExp(`<(\\/?)${tag}\\b[^>]*>`, "gi");
+      innerRe.lastIndex = start;
+      let depth = 1;
+      let end = bodyMarkup.length;
+      for (let im = innerRe.exec(bodyMarkup); im; im = innerRe.exec(bodyMarkup)) {
+        depth += im[1] ? -1 : 1;
+        if (depth === 0) { end = im.index; break; }
+      }
+      const inner = bodyMarkup.slice(start, end);
+      const childCount = (inner.match(/<[a-zA-Z][a-zA-Z0-9-]*\b/g) || []).length;
+      const visibleText = inner.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      if (childCount >= 2 || visibleText.length >= 2) {
+        const label = idMatch ? `#${idMatch[1]}` : (classes[0] ? `.${classes[0]}` : `<${tag}>`);
+        fail(`content container "${label}" (>=25cqw) has \`aria-hidden="true"\`, which blinds layout overlap checks — remove \`aria-hidden="true"\` from focal/content cards (aria_hidden_on_content_container)`);
+      }
+    }
+  }
+
+  // --- P1-1 (6b0ad9c1 F4): shared_stage_script_mutation ----------------------
+  // Shared-stage rail slots (`data-skeleton="stage"`) are pixel-locked and
+  // pre-stamped per frame by `frame-packets`. Scripts must never mutate
+  // `.hf-stage-lockup` / `.hf-stage-slot` / `[data-slot-index]` attributes.
+  if (/\bdata-skeleton\s*=\s*["']stage["']/i.test(tplHtml)) {
+    const STAGE_TARGET_RE = /(?:\.hf-stage-(?:lockup|slot|slots|title|dot|check|warn|label)\b|\[data-slot-index\b|\[data-skeleton\b)/;
+    for (const b of inlineScripts) {
+      const clean = stripJsComments(stripRuntime(b[1]));
+      for (const gm of clean.matchAll(/\b(?:tl|timeline|gsap)\.(?:set|to|from|fromTo)\s*\(\s*(["'])((?:(?!\1).)+)\1/g)) {
+        if (STAGE_TARGET_RE.test(gm[2])) {
+          fail(`script mutates locked shared-stage selector "${gm[2]}" — \`.hf-stage-lockup\` slots are pre-stamped by frame-packets and must remain untouched (shared_stage_script_mutation)`);
+        }
+      }
+      for (const dm of clean.matchAll(/querySelector(?:All)?\s*\(\s*(["'])((?:(?!\1).)+)\1\s*\)[^\n;]*(?:\.setAttribute\b|\.dataset\b|\.classList\b)/g)) {
+        if (STAGE_TARGET_RE.test(dm[2])) {
+          fail(`script mutates locked shared-stage DOM "${dm[2]}" — \`.hf-stage-lockup\` slots are pre-stamped by frame-packets and must remain untouched (shared_stage_script_mutation)`);
+        }
+      }
+    }
+  }
 }
 
 // --- warnings (do not gate) --------------------------------------------------
