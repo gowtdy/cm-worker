@@ -1340,6 +1340,77 @@ tl.fromTo(".sig-icon.check", { scale: 1, autoAlpha: 1 }, { scale: 0, autoAlpha: 
   const rOkExit = spawnSync("node", [join(ROOT, "scripts", "frame-selfcheck.mjs"), okExit], { encoding: "utf8" });
   assert.strictEqual(rOkExit.status, 0, `clean 1->0 exit fromTo must pass: ${rOkExit.stderr}`);
 
+  // P1-1 (6b0ad9c1 F1/F4): uncentered_left_50_element, aria_hidden_on_content_container, shared_stage_script_mutation
+  const badCenter = join(dirNtm, "01-bad-center.html");
+  writeFileSync(badCenter, `<template>
+<div id="root" data-composition-id="01-bad-center" data-width="1920" data-height="1080" data-duration="5">
+  <div class="clip bg" data-start="0" data-duration="5" data-track-index="0"></div>
+  <div id="f01-center" aria-hidden="true"><span>a</span><span>b</span></div>
+</div>
+<style>#f01-center{position:absolute;left:50%;top:41%;width:45cqw;}</style>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+<script>
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+window.__timelines["01-bad-center"] = tl;
+tl.fromTo("#f01-center", { autoAlpha: 0 }, { autoAlpha: 1, duration: 0.5 }, 0);
+</script>
+</template>`);
+  const rBadCenter = spawnSync("node", [join(ROOT, "scripts", "frame-selfcheck.mjs"), badCenter], { encoding: "utf8" });
+  assert.notStrictEqual(rBadCenter.status, 0, "uncentered #f01-center with aria-hidden must fail");
+  assert.ok(rBadCenter.stderr.includes("uncentered_left_50_element"), rBadCenter.stderr);
+  assert.ok(rBadCenter.stderr.includes("aria_hidden_on_content_container"), rBadCenter.stderr);
+
+  const okSplitAndAlias = join(dirNtm, "01-ok-split.html");
+  writeFileSync(okSplitAndAlias, `<template>
+<div id="root" data-composition-id="01-ok-split" data-width="1920" data-height="1080" data-duration="5">
+  <div class="clip bg" data-start="0" data-duration="5" data-track-index="0"></div>
+  <div class="right-col">Right column</div>
+  <svg id="f2-frame" class="f2-frame" aria-hidden="true"><rect width="10" height="10"/></svg>
+</div>
+<style>
+.right-col{position:absolute;left:50%;width:42cqw;}
+.f2-frame{position:absolute;left:50%;width:68cqw;}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+<script>
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+window.__timelines["01-ok-split"] = tl;
+gsap.set("#f2-frame", { xPercent: -50, yPercent: -50 });
+tl.fromTo(".right-col", { autoAlpha: 0 }, { autoAlpha: 1, duration: 0.5 }, 0);
+</script>
+</template>`);
+  const rOkSplit = spawnSync("node", [join(ROOT, "scripts", "frame-selfcheck.mjs"), okSplitAndAlias], { encoding: "utf8" });
+  assert.strictEqual(rOkSplit.status, 0, `right-col split & id/class alias centering must pass: ${rOkSplit.stderr}`);
+
+  const badStageMut = join(dirNtm, "04-bad-stage.html");
+  writeFileSync(badStageMut, `<template>
+<div id="root" data-composition-id="04-bad-stage" data-width="1920" data-height="1080" data-duration="5">
+  <div class="clip bg" data-start="0" data-duration="5" data-track-index="0"></div>
+  <div class="clip hf-stage-lockup" data-skeleton="stage" data-start="0" data-duration="5" data-track-index="1">
+    <div class="hf-stage-slot" data-skeleton="stage" data-slot-index="2" data-state="active">02 Growth</div>
+  </div>
+</div>
+<style>.bg{position:absolute;inset:0;}</style>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+<script>
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+window.__timelines["04-bad-stage"] = tl;
+tl.set('[data-slot-index="2"]', { attr: { "data-state": "done" } }, 0.2);
+</script>
+</template>`);
+  const rBadStage = spawnSync("node", [join(ROOT, "scripts", "frame-selfcheck.mjs"), badStageMut], { encoding: "utf8" });
+  assert.notStrictEqual(rBadStage.status, 0, "script mutating [data-slot-index] must fail");
+  assert.ok(rBadStage.stderr.includes("shared_stage_script_mutation"), rBadStage.stderr);
+
+  // P0-1 dual mirror & concurrency=2 check
+  const audioA = readFileSync(join(ROOT, "skills", "media-use", "audio", "scripts", "audio_aiflow.mjs"), "utf8");
+  const audioB = readFileSync(join(ROOT, ".claude", "skills", "media-use", "audio", "scripts", "audio_aiflow.mjs"), "utf8");
+  assert.strictEqual(audioA, audioB, "audio_aiflow.mjs skills/ and .claude/skills/ mirrors must match byte-for-byte");
+  assert.ok(/HYPERFRAMES_TTS_CONCURRENCY\)\s*\|\|\s*2\b/.test(audioA), "audio_aiflow.mjs default ttsConcurrency must be 2");
+
   console.log("shared stage skeletons + __hf runtime + selfcheck syntax/placeholder/center/data-prop/non-transform gates OK");
 }
 
