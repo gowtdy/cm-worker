@@ -11,6 +11,7 @@ composing and writing in one response.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -23,6 +24,12 @@ _CONTRACT_CARD_CANDIDATES = (
 )
 
 STORYBOARD_DURATION_BUDGET_ENV = "HTMLVIDEO_STORYBOARD_DURATION_BUDGET"
+VOICE_WPS_ENV = "HTMLVIDEO_TTS_VOICE_WPS"
+# Empirical speaking rate overrides (spoken units/sec incl. frame tail) for
+# noticeably slower/faster TTS voices (6b0edeb0 P1-2: grannny-female ~101 WPM).
+VOICE_WPS_OVERRIDES: dict[str, float] = {
+    "english|grannny-female": 1.75,
+}
 _VOICEOVER_LINE_RE = re.compile(r'^\s*-\s+voiceover:\s*"([^"]*)"', re.MULTILINE)
 _CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _NON_CJK_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*")
@@ -53,22 +60,76 @@ def _lang_bucket(language: str) -> str:
     return "en"
 
 
-def compute_pacing_budget(duration_s: float, language: str = "en") -> dict:
+def _resolve_voice_wps(voice: str | None) -> float | None:
+    """Resolve an empirical speaking rate (units/s) override for a TTS voice."""
+    key = (voice or "").strip().strip("\"'").lower()
+    if not key:
+        return None
+    raw_env = os.environ.get(VOICE_WPS_ENV)
+    if raw_env is not None:
+        s = raw_env.strip()
+        if s.lower() in ("off", "none", "0", "false"):
+            return None
+        table: dict[str, float] = dict(VOICE_WPS_OVERRIDES)
+        if s:
+            if s.startswith("{"):
+                try:
+                    parsed = json.loads(s)
+                    if isinstance(parsed, dict):
+                        for k, v in parsed.items():
+                            try:
+                                fv = float(v)
+                                if fv > 0:
+                                    table[str(k).strip().lower()] = fv
+                            except (TypeError, ValueError):
+                                pass
+                except json.JSONDecodeError:
+                    pass
+            else:
+                for item in re.split(r"[,;]+", s):
+                    if "=" not in item:
+                        continue
+                    k, v = item.split("=", 1)
+                    try:
+                        fv = float(v.strip())
+                        if fv > 0:
+                            table[k.strip().lower()] = fv
+                    except ValueError:
+                        pass
+        return table.get(key)
+    return VOICE_WPS_OVERRIDES.get(key)
+
+
+def compute_pacing_budget(
+    duration_s: float,
+    language: str = "en",
+    voice: str = "",
+) -> dict:
     """Deterministically derive frame count and spoken unit budget from target runtime.
 
     Calibrated against empirical TTS outputs (6b083ee7: 2.46 wps, 6b082a5b: 2.31 wps,
-    including frame tail padding).
+    including frame tail padding), with per-voice overrides in VOICE_WPS_OVERRIDES
+    (e.g. `english|grannny-female` at 1.75 wps).
     """
     bucket = _lang_bucket(language)
     if bucket == "zh":
-        rate, unit_label = 3.9, "Chinese chars"
+        base_rate, unit_label = 3.9, "Chinese chars"
         per_lo, per_hi = 24, 34
     elif bucket == "ja":
-        rate, unit_label = 4.8, "Japanese chars"
+        base_rate, unit_label = 4.8, "Japanese chars"
         per_lo, per_hi = 28, 40
     else:
-        rate, unit_label = 2.35, "words"
+        base_rate, unit_label = 2.35, "words"
         per_lo, per_hi = 15, 21
+
+    voice_rate = _resolve_voice_wps(voice)
+    if voice_rate is not None and voice_rate > 0:
+        rate = voice_rate
+        ratio = rate / base_rate
+        per_lo = max(8, int(round(per_lo * ratio)))
+        per_hi = max(per_lo + 4, int(round(per_hi * ratio)))
+    else:
+        rate = base_rate
 
     target_units = max(20, int(round(duration_s * rate)))
     min_units = max(16, int(round(target_units * 0.88)))
@@ -125,7 +186,8 @@ def format_pacing_budget_block(brief_text: str, vo_mode: str = "") -> str:
     if dur is None:
         return ""
     lang = _brief_field(brief_text, "language") or "en"
-    b = compute_pacing_budget(dur, lang)
+    voice = _brief_field(brief_text, "voice")
+    b = compute_pacing_budget(dur, lang, voice=voice)
     return (
         "## Pacing & duration budget (computed from brief length — authoritative)\n\n"
         f"- Target runtime: **{int(round(dur))}s** (effective TTS pace ~{b['rate']} {b['unit_label']}/s incl. frame tail).\n"
@@ -176,7 +238,11 @@ def _prompt_footer(text_out: bool = False) -> str:
             "phrase-segmented `voiceover` lines).\n\n"
             "Keep thinking concise (beat list + key cues only; NEVER draft full "
             "frame blocks or voiceover sentences inside thinking — write them once "
-            "in your visible output). Do not write `## Video direction` or "
+            "in your visible output). Hard no-ops in thinking: NEVER count or number "
+            "individual words (`Start1 with2...`) — estimate ~15–20 words per body "
+            "sentence at a glance; NEVER debate blueprint candidates — tag one "
+            "obvious fit or omit `- blueprint:` (visual Phase A decides blueprints). "
+            "Do not write `## Video direction` or "
             "time-coded `Scene` shot blocks — those belong to `/aiflow-build-frame-visual`.\n"
         )
     return (

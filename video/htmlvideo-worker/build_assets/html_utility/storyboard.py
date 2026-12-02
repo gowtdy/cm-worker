@@ -277,7 +277,9 @@ def _check_duration_shortfall(
     if dur is None:
         return None
     lang = _brief_language(project_dir) or "en"
-    budget = compute_pacing_budget(dur, lang)
+    voice_m = re.search(r"^voice:\s*(.+?)\s*$", brief_text, re.M)
+    voice = voice_m.group(1).strip() if voice_m else ""
+    budget = compute_pacing_budget(dur, lang, voice=voice)
     spoken_frames, units = count_spoken_units(storyboard_text, lang)
     if units < budget["gate_min_units"]:
         return budget, spoken_frames, units

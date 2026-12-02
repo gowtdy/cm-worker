@@ -345,24 +345,27 @@ TWO_PHASE_A_MAX_TURNS = 20
 # P2-3: hedge any slow frame independently when it shows no Write after HEDGE_AFTER s.
 HEDGE_ENV = "HTMLVIDEO_FRAME_HTML_HEDGE"
 HEDGE_AFTER_ENV = "HTMLVIDEO_FRAME_HTML_HEDGE_AFTER"
+HEDGE_MAX_OUTPUT_ENV = "HTMLVIDEO_FRAME_HTML_HEDGE_MAX_OUTPUT"
 MAX_HEDGES_ENV = "HTMLVIDEO_FRAME_HTML_MAX_HEDGES"
 HEDGE_EFFORT_ENV = "HTMLVIDEO_FRAME_HTML_HEDGE_EFFORT"
 SLIM_KEEP_SNIPPETS_ENV = "HTMLVIDEO_FRAME_HTML_SLIM_KEEP_SNIPPETS"
-DEFAULT_HEDGE_AFTER = 120
+DEFAULT_HEDGE_AFTER = 95
 DEFAULT_MAX_HEDGES = 9
 DEFAULT_HEDGE_EFFORT = "low"
 HEDGE_POLL_SECONDS = 5
 HEDGE_DIR = os.path.join(".hyperframes", "hedge")
-# Cross-frame prefix KV cache warm-up: give frame #1 a 1.5s head-start so the
-# gateway finishes prefill of the shared prefix before siblings fan out (P0-3 6b0d1517).
+# Cross-frame prefix KV cache warm-up: give frame #1 a 3.5s head-start (~0.9s
+# Bun CLI startup + ~2.6s gateway prefill) so all concurrent siblings hit the
+# 7,168-token shared prefix cache (P0-3 6b0edeb0; independent from visual.py).
+FRAME_HTML_WARMUP_ENV = "HTMLVIDEO_FRAME_HTML_WARMUP_SECONDS"
 PREFIX_WARMUP_ENV = "HTMLVIDEO_PREFIX_WARMUP_SECONDS"
-DEFAULT_PREFIX_WARMUP_SECONDS = 1.5
-# A hedge races a stripped minimal-motion fallback (blueprint + recipes stripped)
-# at low effort (verified 2026-11-26 on deepseek-v4-pro-0813: 54s, 0 thinking,
-# valid selfcheck), bounded to 1 turn / 24000 cap / 180s (6b07fd3a).
-HEDGE_MAX_OUTPUT = "24000"
+DEFAULT_PREFIX_WARMUP_SECONDS = 3.5
+# A hedge races a stripped minimal-motion fallback at low effort, bounded to
+# 32000 output cap / 240s so 22k+ thinking does not trigger mid-output splits
+# or edge timeouts (6b0edeb0 P0-2). Rollback: HTMLVIDEO_FRAME_HTML_HEDGE_MAX_OUTPUT=24000.
+HEDGE_MAX_OUTPUT = "32000"
 HEDGE_MAX_TURNS = 30
-HEDGE_TIMEOUT = 180
+HEDGE_TIMEOUT = 240
 # P2-5: retries started with < DEGRADE_WINDOW s left before the stage deadline
 # use the minimal-motion prompt.
 DEGRADE_ENV = "HTMLVIDEO_FRAME_HTML_DEGRADE"
@@ -471,14 +474,39 @@ def _read_skeleton_text(workdir: str | None, frame_id: str) -> str:
         return ""
 
 
+_ROOT_DIV_RE = re.compile(r"<div\b[^>]*\bid=[\"']root[\"'][^>]*>", re.IGNORECASE)
+_SCRIPT_CLOSE_RE = re.compile(r"</script\s*>", re.IGNORECASE)
+_TEMPLATE_CLOSE_RE = re.compile(r"</template\s*>", re.IGNORECASE)
+
+
 def _extract_template_html(text: str | None) -> str | None:
-    """Extract the complete `<template>…</template>` fragment from a text-out reply."""
+    """Extract the complete `<template>…</template>` fragment from a text-out reply.
+
+    Layer-1 continuation fallback (6b0edeb0 P0-2): if `claude --print --output-format
+    json` auto-continued after `max_tokens` and dropped the opening `<template>` line
+    (or trailing `</template>`), recover a complete `<div id="root"...>…</script>`
+    payload and re-wrap it in `<template>…</template>`. Downstream `_normalize_frame_html`
+    + `frame-selfcheck.mjs` still enforce full structural validity.
+    """
     if not text:
         return None
     m = _TEMPLATE_RE.search(text)
-    if not m:
+    if m:
+        return m.group(0).strip()
+    root_m = _ROOT_DIV_RE.search(text)
+    if not root_m:
         return None
-    return m.group(0).strip()
+    tail = text[root_m.start():]
+    script_closes = list(_SCRIPT_CLOSE_RE.finditer(tail))
+    if not script_closes:
+        return None
+    last_script_end = script_closes[-1].end()
+    tpl_close = _TEMPLATE_CLOSE_RE.search(tail, last_script_end)
+    if tpl_close:
+        body = tail[:tpl_close.end()].strip()
+        return f"<template>\n{body}"
+    body = tail[:last_script_end].strip()
+    return f"<template>\n{body}\n</template>"
 
 
 _STYLE_BLOCK_RE = re.compile(r"(<style\b[^>]*>)([\s\S]*?)(</style>)", re.IGNORECASE)
@@ -961,10 +989,12 @@ def _worker_prompt(
             f"- Thinking discipline: cap planning at <=12 short bullets (element roles + "
             f"scene timestamps ONLY, <=400 words total) — NEVER draft raw CSS rules, "
             f"HTML markup, SVG `<path d=\"…\">` / `viewBox` coordinate math, or GSAP "
-            f"`tl.*` code blocks inside thinking; use static CSS grid/flex (no `xPercent` "
-            f"track-panning math) and simple round SVG viewBox coords (`0 0 100 100` or "
-            f"`0 0 400 160`) directly on the first pass, then emit `<template>…</template>` "
-            f"immediately.\n"
+            f"`tl.*` code blocks inside thinking; NEVER run a mental `Potential selfcheck:` / "
+            f"`Potential issue:` audit loop or line-by-line CSS/JS review in thinking — "
+            f"emit `<template>…</template>` immediately after the <=12 planning bullets; "
+            f"the Python driver runs `frame-selfcheck.mjs` automatically in 0.1s. Use static "
+            f"CSS grid/flex (no `xPercent` track-panning math) and simple round SVG viewBox "
+            f"coords (`0 0 100 100` or `0 0 400 160`) directly on the first pass.\n"
             f"- Reply ONLY with the complete `<template>…</template>` fragment "
             f"(no markdown commentary; on unrecoverable failure reply only: "
             f"`fail {frame_id}: <reason>`).{skeleton_sec}"
@@ -1020,11 +1050,17 @@ token VALUES (hex, font families) are always exact.
   elements straight off the roles/`focal`/Scene text on the composition's
   cqw·cqh grid; write cqw/cqh values, not pixel math;
 - do NOT re-decide colors, type sizes, or layout — frame.md tokens and the
-  `## Video direction` block already fix them; name elements after their roles.
+  `## Video direction` block already fix them; name elements after their roles;
+- NEVER run a mental `Potential selfcheck:` / `Potential issue:` audit loop or
+  line-by-line CSS/JS review in thinking — the driver runs `frame-selfcheck.mjs`
+  automatically in 0.1s.
 {ledger_line}- layout & visual guardrails: NEVER add an in-frame `.caption-band` or bottom
   subtitle bar (`captions.html` owns `y > 83cqh`); use `display: flex` or
   `display: grid` (`padding`, `gap`, `box-sizing: border-box`) inside cards and
   side-by-side panels instead of raw `position: absolute` row/column offsets;
+  when placing a connector `<svg viewBox="…">` inside a `display: flex` row,
+  ALWAYS set `flex: 1 1 0; width: 0; min-width: 0;` (NEVER `flex: 1 1 auto`,
+  which expands to the SVG's intrinsic aspect-ratio width and overflows the row);
   keep text on white/cream surfaces in dark `ink` (ALL candies — coral `#E85D4E`,
   yellow, lime, mint, peach, lavender, sky, violet — are for pill/badge/bar FILLS
   only, NEVER CSS text `color:` on white/cream); inline highlight pills around
@@ -1481,6 +1517,8 @@ def _build_frame_html_driver_pipeline(project_dir, logger):
     text_out_on = _env_on(TEXT_OUT_ENV, default=True) and not two_phase
     hedge_on = _env_on(HEDGE_ENV, default=True)
     hedge_after = _env_positive_int(HEDGE_AFTER_ENV, DEFAULT_HEDGE_AFTER, env_logger)
+    hedge_max_output = str(_env_positive_int(
+        HEDGE_MAX_OUTPUT_ENV, int(HEDGE_MAX_OUTPUT), env_logger))
     max_hedges = _env_positive_int(MAX_HEDGES_ENV, DEFAULT_MAX_HEDGES, env_logger)
     raw_hedge_effort = os.environ.get(HEDGE_EFFORT_ENV, "").strip()
     if raw_hedge_effort and raw_hedge_effort in _ALLOWED_EFFORTS:
@@ -1565,7 +1603,7 @@ def _build_frame_html_driver_pipeline(project_dir, logger):
                 kw["timeout"] = max(DEGRADE_MIN_TIMEOUT, int(remaining or 0))
             elif mode == "hedge":
                 prompt += _hedge_suffix(text_out=use_text_out)
-                extra_env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = HEDGE_MAX_OUTPUT
+                extra_env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = hedge_max_output
                 extra_env["CLAUDE_CODE_EFFORT_LEVEL"] = hedge_effort
                 if not use_text_out:
                     kw["max_turns"] = HEDGE_MAX_TURNS
@@ -1740,7 +1778,10 @@ def _build_frame_html_driver_pipeline(project_dir, logger):
         return prim_res
 
     try:
-        raw_warmup = os.environ.get(PREFIX_WARMUP_ENV, "").strip()
+        raw_warmup = (
+            os.environ.get(FRAME_HTML_WARMUP_ENV, "").strip()
+            or os.environ.get(PREFIX_WARMUP_ENV, "").strip()
+        )
         try:
             warmup_s = float(raw_warmup) if raw_warmup else DEFAULT_PREFIX_WARMUP_SECONDS
         except ValueError:

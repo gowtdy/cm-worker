@@ -58,6 +58,7 @@ def step_init(
     notes: str,
     style_preset=None,
     arc=None,
+    voice: str | None = None,
     task_id: str = "",
 ) -> StepResult:
     t0 = time.time()
@@ -77,6 +78,7 @@ def step_init(
         notes=notes,
         style_preset=style_preset,
         arc=arc,
+        voice=voice,
         task_id=task_id,
     )
     return StepResult(ret=ret, msg=msg, cost=time.time() - t0)
