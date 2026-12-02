@@ -30,8 +30,13 @@ export function parseSceneMidpoints(html) {
   let m;
   while ((m = re.exec(html)) !== null) {
     const attrs = m[1];
-    if (!/\bdata-composition-src=/.test(attrs)) continue;
+    const srcM = attrs.match(/\bdata-composition-src="([^"]+)"/);
+    if (!srcM) continue;
     const idm = attrs.match(/\bid="el-([A-Za-z0-9_-]+)"/);
+    const compId = idm?.[1] ?? "";
+    // Skip full-timeline captions overlay — its midpoint duplicates the middle scene frame
+    // and forces a redundant extra snapshot + contact-sheet-2.jpg.
+    if (compId === "captions" || /(?:^|\/)captions\.html$/i.test(srcM[1])) continue;
     const startM = attrs.match(/\bdata-start="([\d.]+)"/);
     const durM = attrs.match(/\bdata-duration="([\d.]+)"/);
     if (!startM || !durM) continue;
