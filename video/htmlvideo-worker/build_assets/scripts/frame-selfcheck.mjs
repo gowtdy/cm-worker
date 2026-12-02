@@ -792,11 +792,12 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
     }
   }
 
-  // --- P1-1 (6b0ad9c1 F4): shared_stage_script_mutation ----------------------
-  // Shared-stage rail slots (`data-skeleton="stage"`) are pixel-locked and
-  // pre-stamped per frame by `frame-packets`. Scripts must never mutate
-  // `.hf-stage-lockup` / `.hf-stage-slot` / `[data-slot-index]` attributes.
-  if (/\bdata-skeleton\s*=\s*["']stage["']/i.test(tplHtml)) {
+  // --- P1-1 (6b0ad9c1 F4 + 6b0d1517 F3/F6): shared_stage_script_mutation -----
+  // Shared-stage rail slots are pixel-locked and pre-stamped per frame by
+  // `frame-packets`. Trigger whenever the frame hosts `.hf-stage-lockup` /
+  // `data-stage-layout` OR `data-skeleton="stage"` (guards against text_out
+  // workers stripping `data-skeleton="stage"` as in 6b0d1517 F3/F6).
+  if (/(?:\bdata-skeleton\s*=\s*["']stage["']|\bhf-stage-lockup\b|\bdata-stage-layout\s*=)/i.test(tplHtml)) {
     const STAGE_TARGET_RE = /(?:\.hf-stage-(?:lockup|slot|slots|title|dot|check|warn|label)\b|\[data-slot-index\b|\[data-skeleton\b)/;
     for (const b of inlineScripts) {
       const clean = stripJsComments(stripRuntime(b[1]));
@@ -809,6 +810,233 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
         if (STAGE_TARGET_RE.test(dm[2])) {
           fail(`script mutates locked shared-stage DOM "${dm[2]}" — \`.hf-stage-lockup\` slots are pre-stamped by frame-packets and must remain untouched (shared_stage_script_mutation)`);
         }
+      }
+    }
+  }
+
+  // --- P1-1 (6b0d1517 F9): fromto_immediate_render_false_unhidden ------------
+  // Using `tl.fromTo(sel, { autoAlpha: 0 }, { ..., immediateRender: false }, t)`
+  // at t > 0.15s without hiding `sel` at t=0 (via CSS opacity:0/visibility:hidden
+  // or `tl.set`/`gsap.set`) leaves `sel` visibly exposed before `t`, then snaps
+  // it to 0 and pops it in a second time.
+  {
+    const labelTimes = new Map();
+    for (const lm of allJs.matchAll(/\b(?:tl|timeline)\.addLabel\s*\(\s*["']([^"']+)["']\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)/g)) {
+      labelTimes.set(lm[1], parseFloat(lm[2]));
+    }
+    const resolvePos = (raw) => {
+      if (!raw) return null;
+      const t = raw.trim();
+      if (/^[0-9]+(?:\.[0-9]+)?$/.test(t)) return parseFloat(t);
+      const qm = /^["']([^"']+)["']$/.exec(t);
+      if (qm && labelTimes.has(qm[1])) return labelTimes.get(qm[1]);
+      return null;
+    };
+    const isHiddenInCss = (sel) => {
+      const tokens = sel.match(/[#.][A-Za-z_-][A-Za-z0-9_-]*/g) || [];
+      const tail = tokens.length ? tokens[tokens.length - 1] : sel.trim();
+      if (!tail) return false;
+      const esc = tail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`(?:^|[,\\s])${esc}(?=[\\s,{:+~>]|$)[^{]*\\{([^{}]+)\\}`, "g");
+      for (const cm of allCss.matchAll(re)) {
+        if (/\bopacity\s*:\s*0(?![.\d])|\bvisibility\s*:\s*hidden\b/i.test(cm[1])) return true;
+      }
+      return false;
+    };
+    const isHiddenAtZeroInJs = (sel) => {
+      const tokens = sel.match(/[#.][A-Za-z_-][A-Za-z0-9_-]*/g) || [];
+      const candidates = new Set([sel.trim()]);
+      if (tokens.length) candidates.add(tokens[tokens.length - 1]);
+      for (const sm of allJs.matchAll(/\b(?:tl|timeline|gsap)\.set\s*\(\s*(["'`])((?:(?!\1).)+)\1\s*,\s*\{([^{}]+)\}(?:\s*,\s*([^)]+))?\)/g)) {
+        const setTarget = sm[2];
+        const setVars = sm[3];
+        const setPos = sm[4] ? resolvePos(sm[4]) : 0;
+        if (setPos !== null && setPos > 0.05) continue;
+        if (!/\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(setVars)) continue;
+        const parts = setTarget.split(",").map((s) => s.trim());
+        for (const cand of candidates) {
+          if (parts.some((p) => p === cand || p.endsWith(" " + cand))) return true;
+        }
+      }
+      return false;
+    };
+    for (const fm of allJs.matchAll(/\b(?:tl|timeline)\.fromTo\s*\(\s*(["'`])((?:(?!\1).)+)\1\s*,\s*\{([^{}]+)\}\s*,\s*\{([^{}]+)\}\s*,\s*([^)]+)\)/g)) {
+      const target = fm[2].trim();
+      const fromVars = fm[3];
+      const toVars = fm[4];
+      const posVal = resolvePos(fm[5]);
+      if (posVal === null || posVal <= 0.15) continue;
+      if (!/\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(fromVars)) continue;
+      if (!/\bimmediateRender\s*:\s*false\b/.test(toVars)) continue;
+      if (!isHiddenInCss(target) && !isHiddenAtZeroInJs(target)) {
+        fail(`\`tl.fromTo("${target}", { autoAlpha/opacity: 0 }, { immediateRender: false }, ${posVal})\` has no initial hide at t=0 — element will flash visibly before ${posVal}s then vanish and re-pop; remove \`immediateRender: false\` or add \`tl.set("${target}", { autoAlpha: 0 }, 0)\` (fromto_immediate_render_false_unhidden)`);
+      }
+    }
+  }
+
+  // --- P1-1 (6b0d1517 F5): candy_text_on_light_surface -----------------------
+  // Design contract forbids candy-colored foreground text on white/cream
+  // surfaces; candy tokens belong on pill/badge/bar backgrounds with dark ink.
+  {
+    const CANDY_HEXES = new Set([
+      "#E85D4E", "#F2D160", "#C4D94E", "#A8E6CF",
+      "#F5B895", "#C5B5E0", "#8BB4F7", "#A06CE8",
+    ]);
+    for (const cm of allCss.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
+      const sel = cm[1].trim();
+      const body = cm[2];
+      if (!sel || sel.startsWith("@")) continue;
+      const hasDarkBg = /\bbackground(?:-color)?\s*:[^;]*(?:#1A1A1A|#1E1E1E|#000(?:000)?|#111(?:111)?|#222(?:222)?)/i.test(body);
+      if (hasDarkBg) continue;
+      for (const colM of body.matchAll(/(?:^|;)\s*color\s*:\s*(#[0-9a-fA-F]{6})\b/gi)) {
+        const hex = colM[1].toUpperCase();
+        if (CANDY_HEXES.has(hex)) {
+          fail(`"${sel}" sets candy foreground text \`color: ${hex}\` on a light surface — use dark ink \`#1A1A1A\` for text (candy hexes are for pill/badge fills only) (candy_text_on_light_surface)`);
+        }
+      }
+    }
+  }
+
+  // --- P1-1 (6b0d1517 F7): empty_card_dead_window ----------------------------
+  // Catch cards that slide/fade onto screen completely empty while all child
+  // labels/rows remain hidden for >1.8s (e.g. 6b0d1517 F7 blank cards 2.45–5.05s).
+  {
+    const bodyMarkup = tplHtml
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+    const labelTimes = new Map();
+    for (const lm of allJs.matchAll(/\b(?:tl|timeline)\.addLabel\s*\(\s*["']([^"']+)["']\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)/g)) {
+      labelTimes.set(lm[1], parseFloat(lm[2]));
+    }
+    const resolvePos = (raw) => {
+      if (!raw) return null;
+      const t = raw.trim();
+      if (/^[0-9]+(?:\.[0-9]+)?$/.test(t)) return parseFloat(t);
+      const qm = /^["']([^"']+)["']$/.exec(t);
+      if (qm && labelTimes.has(qm[1])) return labelTimes.get(qm[1]);
+      return null;
+    };
+    const hiddenAtZeroSels = new Set();
+    for (const sm of allJs.matchAll(/\b(?:tl|timeline|gsap)\.set\s*\(\s*(["'])((?:(?!\1).)+)\1\s*,\s*\{([^{}]+)\}(?:\s*,\s*([^)]+))?\)/g)) {
+      const pos = sm[4] ? resolvePos(sm[4]) : 0;
+      if (pos !== null && pos > 0.05) continue;
+      if (!/\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(sm[3])) continue;
+      for (const p of sm[2].split(",")) hiddenAtZeroSels.add(p.trim());
+    }
+    // Collect reveal times per selector (fromTo / from / to with autoAlpha/opacity -> 1)
+    const revealTimes = [];
+    for (const rm of allJs.matchAll(/\b(?:tl|timeline)\.(fromTo|from|to)\s*\(\s*(["'])((?:(?!\2).)+)\2\s*,\s*\{([^{}]+)\}(?:\s*,\s*\{([^{}]+)\})?\s*,\s*([^)]+)\)/g)) {
+      const method = rm[1];
+      const sel = rm[3].trim();
+      const v1 = rm[4];
+      const v2 = rm[5] || "";
+      const pos = resolvePos(rm[6]);
+      if (pos === null) continue;
+      const isReveal =
+        (method === "from" && /\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(v1)) ||
+        (method === "fromTo" && /\b(?:autoAlpha|opacity)\s*:\s*1\b/.test(v2)) ||
+        (method === "to" && /\b(?:autoAlpha|opacity)\s*:\s*1\b/.test(v1));
+      if (isReveal) revealTimes.push({ sel, pos });
+    }
+    const earliestRevealForToken = (tok) => {
+      let best = Infinity;
+      for (const r of revealTimes) {
+        const parts = r.sel.split(",").map((s) => s.trim());
+        if (parts.some((p) => p === tok || p.endsWith(" " + tok))) {
+          if (r.pos < best) best = r.pos;
+        }
+      }
+      return best;
+    };
+    const isTokHiddenAtZero = (tok) => {
+      for (const h of hiddenAtZeroSels) {
+        if (h === tok || h.endsWith(" " + tok)) return true;
+      }
+      return false;
+    };
+    // Scan card containers in <template>
+    const cardRe = /<(div|section|article)\b([^>]*)>/gi;
+    for (const cm of bodyMarkup.matchAll(cardRe)) {
+      const tag = cm[1].toLowerCase();
+      const attrs = cm[2];
+      const idM = /\bid\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      const clsM = /\bclass\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      const id = idM ? idM[1].trim() : "";
+      const classes = clsM ? clsM[1].trim().split(/\s+/).filter(Boolean) : [];
+      if (id === "stage-card" || id === "root") continue;
+      if (classes.some((c) => /^hf-stage|^bg$/.test(c))) continue;
+      const isCard =
+        /(?:card|panel)/i.test(id) ||
+        classes.some((c) => /(?:^|[-_])(card|panel)(?:$|[-_])/i.test(c));
+      if (!isCard) continue;
+      // Extract card inner slice
+      const start = cm.index + cm[0].length;
+      const innerRe = new RegExp(`<(\\/?)${tag}\\b[^>]*>`, "gi");
+      innerRe.lastIndex = start;
+      let depth = 1;
+      let end = bodyMarkup.length;
+      for (let im = innerRe.exec(bodyMarkup); im; im = innerRe.exec(bodyMarkup)) {
+        depth += im[1] ? -1 : 1;
+        if (depth === 0) { end = im.index; break; }
+      }
+      const inner = bodyMarkup.slice(start, end);
+      const cardToks = [
+        ...(id ? [`#${id}`] : []),
+        ...classes.map((c) => `.${c}`),
+      ];
+      let tCard = Infinity;
+      for (const tok of cardToks) {
+        const t = earliestRevealForToken(tok);
+        if (t < tCard) tCard = t;
+      }
+      if (!Number.isFinite(tCard)) continue;
+      // Walk inner DOM with a real open-tag stack so bare text wrappers like
+      // `<span>Thesis holds</span>` inherit their enclosing `.f7-row` class.
+      const childToks = new Set();
+      let hasUnhiddenText = false;
+      const stack = [];
+      const tokRe = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*)>|([^<]+)/g;
+      for (const tm of inner.matchAll(tokRe)) {
+        if (tm[4] !== undefined) {
+          if (!tm[4].trim()) continue;
+          const ancestorToks = [];
+          for (const frame of stack) {
+            for (const tk of frame.toks) ancestorToks.push(tk);
+          }
+          const hiddenHere = ancestorToks.some((t) => isTokHiddenAtZero(t));
+          if (!hiddenHere) {
+            hasUnhiddenText = true;
+            break;
+          }
+          for (const t of ancestorToks) {
+            if (isTokHiddenAtZero(t)) childToks.add(t);
+          }
+        } else {
+          const isClose = Boolean(tm[1]);
+          const tName = tm[2].toLowerCase();
+          const tAttrs = tm[3] || "";
+          const selfClose = /\/\s*$/.test(tAttrs) || /^(?:br|hr|img|input|path|line|circle|rect)$/.test(tName);
+          if (isClose) {
+            for (let k = stack.length - 1; k >= 0; k--) {
+              if (stack[k].tag === tName) { stack.splice(k); break; }
+            }
+          } else if (!selfClose) {
+            const tid = /\bid\s*=\s*["']([^"']+)["']/i.exec(tAttrs)?.[1];
+            const tcls = (/\bclass\s*=\s*["']([^"']+)["']/i.exec(tAttrs)?.[1] || "").trim().split(/\s+/).filter(Boolean);
+            const toks = [...(tid ? [`#${tid}`] : []), ...tcls.map((c) => `.${c}`)];
+            stack.push({ tag: tName, toks });
+          }
+        }
+      }
+      if (hasUnhiddenText || childToks.size === 0) continue;
+      let minChildReveal = Infinity;
+      for (const ct of childToks) {
+        const t = earliestRevealForToken(ct);
+        if (t < minChildReveal) minChildReveal = t;
+      }
+      if (Number.isFinite(minChildReveal) && minChildReveal - tCard > 1.8) {
+        const label = id ? `#${id}` : `.${classes[0]}`;
+        fail(`card "${label}" arrives at ${tCard}s completely blank while all text children stay hidden until ${minChildReveal}s (${(minChildReveal - tCard).toFixed(2)}s dead window > 1.8s) — reveal at least the card header/pill within <=0.5s of card arrival (empty_card_dead_window)`);
       }
     }
   }
