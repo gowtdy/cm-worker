@@ -1249,7 +1249,7 @@ class SharedStageAndHedgeOptimizationTest(unittest.TestCase):
         from html_utility import frame_html as fh
         self.assertEqual(fh.DEFAULT_HEDGE_EFFORT, "low")
         self.assertEqual(fh.DEFAULT_MAX_HEDGES, 9)
-        self.assertEqual(fh.DEFAULT_HEDGE_AFTER, 95)
+        self.assertEqual(fh.DEFAULT_HEDGE_AFTER, 110)
         self.assertEqual(fh.HEDGE_TIMEOUT, 240)
         self.assertEqual(fh.HEDGE_MAX_OUTPUT, "32000")
         prompt = fh._worker_prompt(
@@ -1263,14 +1263,19 @@ class SharedStageAndHedgeOptimizationTest(unittest.TestCase):
         self.assertIn("NEVER set `white-space: nowrap` on multi-word sentences", prompt)
         self.assertIn("never ghost side-by-side", prompt)
         self.assertIn('<svg preserveAspectRatio="none">', prompt)
-        # P0-2 / P0-3 / P1-1 / P1-4 (6b0edeb0) assertions
-        self.assertEqual(vis.DEFAULT_PREFIX_WARMUP_SECONDS, 0.0)
+        # P0-2 / P0-3 / P1-1 / P1-2 / P1-4 (6b0edeb0 + 6b0fc5df) assertions
+        self.assertEqual(vis.DEFAULT_PREFIX_WARMUP_SECONDS, 1.8)
         self.assertEqual(vis.VISUAL_WARMUP_ENV, "HTMLVIDEO_VISUAL_WARMUP_SECONDS")
+        self.assertEqual(vis.DEFAULT_LAUNCH_STAGGER_SECONDS, 0.25)
+        self.assertEqual(vis.VISUAL_STAGGER_ENV, "HTMLVIDEO_VISUAL_STAGGER_SECONDS")
         self.assertEqual(fh.DEFAULT_PREFIX_WARMUP_SECONDS, 3.5)
         self.assertEqual(fh.FRAME_HTML_WARMUP_ENV, "HTMLVIDEO_FRAME_HTML_WARMUP_SECONDS")
+        self.assertEqual(fh.DEFAULT_LAUNCH_STAGGER_SECONDS, 0.35)
+        self.assertEqual(fh.FRAME_HTML_STAGGER_ENV, "HTMLVIDEO_FRAME_HTML_STAGGER_SECONDS")
         self.assertIn("ALL candies — coral `#E85D4E`", prompt)
         self.assertIn("<=12 short bullets", prompt)
         self.assertIn("Potential selfcheck:", prompt)
+        self.assertIn("character-width pixel arithmetic", prompt)
         self.assertIn("flex: 1 1 0; width: 0; min-width: 0;", prompt)
 
         # P1-4: _minimal_dispatch_text keeps compact snippets by default, strips full & blueprint

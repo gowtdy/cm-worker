@@ -1071,8 +1071,12 @@ Scene 1 (0.0–5.0s): scorecard.
   assert.ok(f2.includes('.hf-stage-slot[data-state="done"] .hf-stage-check { display: block; }'));
   assert.ok(!/class="hf-stage-slot"[^>]*style="background:/i.test(f2),
     "shared-stage slots must use data-accent CSS instead of inline background styles");
-  assert.ok(f2.includes('data-accent="coral"') && f2.includes('.hf-stage-slot[data-accent="coral"]:not([data-state="dim"])'),
-    "shared-stage slots must preserve arbitrary palette accent via data-accent CSS");
+  assert.ok(
+    f2.includes('data-accent="coral"') &&
+      f2.includes('.hf-stage-slot[data-accent="coral"][data-state="active"]') &&
+      f2.includes('.hf-stage-slot[data-accent="coral"][data-state="done"]'),
+    "hairline shared-stage slots must separate active (solid accent) and done (tinted tile + accent border) via data-accent CSS",
+  );
 
   // P0-1 & P1-2: frameMdExcerpt overrides deck placeholder rule (`— figure —`) and floating-pill atmosphere words (`VISION`, `FUTURE`)
   const excerpt = core.frameMdExcerpt(

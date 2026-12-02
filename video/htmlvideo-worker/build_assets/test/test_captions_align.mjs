@@ -112,4 +112,16 @@ if (existsSync(join(REAL_TASK_DIR, "STORYBOARD.md")) && existsSync(join(REAL_TAS
   }
 }
 
+// 4. P2-2 (6b0fc5df): cleanGroupTailWord strips dangling em-dash and semicolon at group ends
+{
+  const { cleanGroupTailWord } = await import("../scripts/captions.mjs");
+  assert.strictEqual(cleanGroupTailWord("9:16 —"), "9:16");
+  assert.strictEqual(cleanGroupTailWord("plugins;"), "plugins");
+  assert.strictEqual(cleanGroupTailWord("editors;"), "editors");
+  assert.strictEqual(cleanGroupTailWord("day —"), "day");
+  assert.strictEqual(cleanGroupTailWord("minutes."), "minutes.");
+  assert.strictEqual(cleanGroupTailWord("timeline?"), "timeline?");
+  assert.strictEqual(cleanGroupTailWord("—"), "—");
+}
+
 console.log("captions script alignment OK");

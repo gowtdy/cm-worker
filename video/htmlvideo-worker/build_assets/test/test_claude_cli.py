@@ -20,7 +20,7 @@ CWD = "/tmp/htmlvideo-proj"
 # Tuple: effort, thinking, max_turns, timeout, deny_agent, max_output, tools
 _PROFILES = {
     "intent": ("medium", "12000", "4", 1800, True, "12000", ""),
-    "storyboard": ("medium", "20000", "8", 1800, True, "20000", "Write"),
+    "storyboard": ("high", "16000", "8", 1800, True, "16000", "Write"),
     "visual_design": ("medium", "24000", "1", 1800, True, "24000", ""),
     "visual": ("medium", "20000", "1", 1800, True, "20000", ""),
     "visual_legacy": ("high", "64000", "100", 1800, True, "32000", None),
@@ -233,7 +233,7 @@ class RunClaudeTests(unittest.TestCase):
         self.assertEqual(_resolve_profile("intent", logger)["max_output"], "12000")
         self.assertEqual(_resolve_profile("visual_design", logger)["max_output"], "24000")
         self.assertEqual(_resolve_profile("visual", logger)["max_output"], "20000")
-        self.assertEqual(_resolve_profile("storyboard", logger)["max_output"], "20000")
+        self.assertEqual(_resolve_profile("storyboard", logger)["max_output"], "16000")
         # 2026-11-26 (6b0795df): verify cap aligned with its 32000 thinking budget
         self.assertEqual(_resolve_profile("verify", logger)["max_output"], "32000")
 
@@ -400,7 +400,7 @@ class RunClaudeTests(unittest.TestCase):
         _, logs, cmd, kwargs = self._invoke(skill="storyboard")
         self.assertEqual(cmd[cmd.index("--max-turns") + 1], "8")
         self.assertIn("timeout=1800", "\n".join(logs.output))
-        self.assertEqual(kwargs["env"]["MAX_THINKING_TOKENS"], "20000")
+        self.assertEqual(kwargs["env"]["MAX_THINKING_TOKENS"], "16000")
         joined = "\n".join(logs.output)
         self.assertIn("invalid HTMLVIDEO_CLAUDE_STORYBOARD_MAX_TURNS", joined)
         self.assertIn("invalid HTMLVIDEO_CLAUDE_STORYBOARD_TIMEOUT", joined)
