@@ -113,10 +113,21 @@ if (tv.error) {
   }
 }
 
+/* ── check (also embeds @hyperframes/lint in json.lint; reuse to avoid double lint) ── */
+const check = run("npx", ["hyperframes", "check", ".", "--json"], { timeout: 300_000 });
+const checkOk = check.status === 0;
+const checkJson = check.error ? null : extractJsonObject(check.stdout);
+
 /* ── lint (json) ────────────────────────────────────────────────────────── */
 say("");
 say("── lint ──");
-const lint = run("npx", ["hyperframes", "lint", ".", "--json"], { timeout: 120_000 });
+const reusedLintJson =
+  checkJson && checkJson.lint && Array.isArray(checkJson.lint.findings)
+    ? checkJson.lint
+    : null;
+const lint = reusedLintJson
+  ? { error: null, status: reusedLintJson.ok ? 0 : 1, stdout: "", stderr: "" }
+  : run("npx", ["hyperframes", "lint", ".", "--json"], { timeout: 120_000 });
 let lintOk = null;
 let lintErrors = [];
 let warnByCode = new Map();
@@ -137,10 +148,11 @@ function parseLintJson(stdout) {
 if (lint.error) {
   say(`  ⚠ cannot run lint: ${lint.error}`);
 } else {
-  const j = parseLintJson(lint.stdout);
+  const j = reusedLintJson || parseLintJson(lint.stdout);
   if (j && Array.isArray(j.findings)) {
     lintOk = !!j.ok;
-    say(`  ok=${j.ok}  errors=${j.errorCount}  warnings=${j.warningCount}  infos=${j.infoCount}  files=${j.filesScanned ?? "?"}`);
+    const filesLabel = j.filesScanned ?? (reusedLintJson ? "check.lint" : "?");
+    say(`  ok=${j.ok}  errors=${j.errorCount}  warnings=${j.warningCount}  infos=${j.infoCount}  files=${filesLabel}`);
     for (const f of j.findings) {
       const file = rel(f.file || "?");
       if (f.severity === "error") {
@@ -188,8 +200,6 @@ say("");
 say("── check ──");
 // Prefer --json: Layout lines are `✗ t=… content_overlap …` without `code:`,
 // so the old text regex silently dropped every layout error (2026-11-22).
-const check = run("npx", ["hyperframes", "check", ".", "--json"], { timeout: 300_000 });
-const checkOk = check.status === 0;
 let chk = { errors: [], warns: [], infos: [] };
 let checkParseMode = "none";
 let checkContradiction = false;
@@ -201,7 +211,7 @@ if (check.error) {
   const indexPath = path.join(videodir, "index.html");
   const indexHtml = fs.existsSync(indexPath) ? fs.readFileSync(indexPath, "utf8") : "";
   const frameStarts = indexHtml ? frameStartTimes(indexHtml) : new Map();
-  const json = extractJsonObject(check.stdout);
+  const json = checkJson;
   const contradictionOpts = {};
   if (json) {
     chk = parseCheckJson(json, { root: videodir, frameStarts });
