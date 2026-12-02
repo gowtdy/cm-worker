@@ -349,17 +349,20 @@ HEDGE_MAX_OUTPUT_ENV = "HTMLVIDEO_FRAME_HTML_HEDGE_MAX_OUTPUT"
 MAX_HEDGES_ENV = "HTMLVIDEO_FRAME_HTML_MAX_HEDGES"
 HEDGE_EFFORT_ENV = "HTMLVIDEO_FRAME_HTML_HEDGE_EFFORT"
 SLIM_KEEP_SNIPPETS_ENV = "HTMLVIDEO_FRAME_HTML_SLIM_KEEP_SNIPPETS"
-DEFAULT_HEDGE_AFTER = 95
+DEFAULT_HEDGE_AFTER = 110
 DEFAULT_MAX_HEDGES = 9
 DEFAULT_HEDGE_EFFORT = "low"
 HEDGE_POLL_SECONDS = 5
 HEDGE_DIR = os.path.join(".hyperframes", "hedge")
-# Cross-frame prefix KV cache warm-up: give frame #1 a 3.5s head-start (~0.9s
-# Bun CLI startup + ~2.6s gateway prefill) so all concurrent siblings hit the
-# 7,168-token shared prefix cache (P0-3 6b0edeb0; independent from visual.py).
+# Cross-frame prefix KV cache warm-up + launch stagger (6b0edeb0 P0-3 + 6b0fc5df P1-1):
+# give frame #1 a 3.5s head-start (~0.9s CLI startup + ~1.2s gateway prefill), then
+# stagger subsequent launches by 0.35s so 8 siblings do not hit Qianfan in a 60ms
+# burst and overflow to un-warmed backend replicas.
 FRAME_HTML_WARMUP_ENV = "HTMLVIDEO_FRAME_HTML_WARMUP_SECONDS"
 PREFIX_WARMUP_ENV = "HTMLVIDEO_PREFIX_WARMUP_SECONDS"
+FRAME_HTML_STAGGER_ENV = "HTMLVIDEO_FRAME_HTML_STAGGER_SECONDS"
 DEFAULT_PREFIX_WARMUP_SECONDS = 3.5
+DEFAULT_LAUNCH_STAGGER_SECONDS = 0.35
 # A hedge races a stripped minimal-motion fallback at low effort, bounded to
 # 32000 output cap / 240s so 22k+ thinking does not trigger mid-output splits
 # or edge timeouts (6b0edeb0 P0-2). Rollback: HTMLVIDEO_FRAME_HTML_HEDGE_MAX_OUTPUT=24000.
@@ -765,6 +768,217 @@ def _rewrite_degenerate_delayed_fromto(html: str) -> tuple[str, int]:
     return next_html, count
 
 
+_BLOCK_ARIA_HIDDEN_RE = re.compile(
+    r"(<(?:div|section|article|main|aside|header|footer)\b)([^>]*?)(\s+aria-hidden\s*=\s*[\"']true[\"'])([^>]*>)",
+    re.IGNORECASE,
+)
+_STAGE_CARD_RULE_RE = re.compile(r"(#stage-card\s*\{)([^{}]+)(\})", re.IGNORECASE)
+_BG_DECL_RE = re.compile(r"(?:^|(?<=;))\s*background(?:-color)?\s*:[^;]+;?", re.IGNORECASE)
+_HF_RUNTIME_BLOCK_RE = re.compile(r"/\*\s*hf-runtime-start\s*\*/[\s\S]*?/\*\s*hf-runtime-end\s*\*/")
+_SIMPLE_QUOTED_SEL_RE = re.compile(r"^(['\"])([#.][A-Za-z0-9_.\s#-]+)\1$")
+
+
+def _strip_container_aria_hidden(html: str) -> tuple[str, int]:
+    """Strip `aria-hidden="true"` from non-skeleton, non-`.bg` block content
+    containers (`div|section|...`) so `hyperframes check` layout overlap checks
+    are never blinded and `aria_hidden_on_content_container` never burns a retry
+    (6b0fc5df F8#1). Icon/SVG tags (`svg|path|span|img`) are untouched.
+    """
+    count = 0
+
+    def _rep(m):
+        nonlocal count
+        pre, before, _aria, after = m.group(1), m.group(2), m.group(3), m.group(4)
+        full_attrs = before + " " + after
+        if re.search(r'\bdata-skeleton\s*=\s*["\']stage["\']', full_attrs, re.IGNORECASE):
+            return m.group(0)
+        cls_m = re.search(r'\bclass\s*=\s*["\']([^"\']*)["\']', full_attrs, re.IGNORECASE)
+        if cls_m and "bg" in cls_m.group(1).split():
+            return m.group(0)
+        count += 1
+        return pre + before + after
+
+    return _BLOCK_ARIA_HIDDEN_RE.sub(_rep, html), count
+
+
+def _lock_stage_card_background(html: str) -> tuple[str, int]:
+    """Prevent worker CSS from overriding the skeleton `#stage-card` background
+    color (fixes F7 background flash and 2.58:1 contrast drop in 6b0fc5df).
+    """
+    if not re.search(r'\bid\s*=\s*["\']stage-card["\']', html, re.IGNORECASE):
+        return html, 0
+    seen_first_bg = False
+    count = 0
+
+    def _fix_style(m):
+        nonlocal seen_first_bg, count
+        open_tag, body, close_tag = m.group(1), m.group(2), m.group(3)
+
+        def _rule_rep(rm):
+            nonlocal seen_first_bg, count
+            head, decls, tail = rm.group(1), rm.group(2), rm.group(3)
+            has_bg = bool(_BG_DECL_RE.search(decls))
+            if not seen_first_bg:
+                if has_bg:
+                    seen_first_bg = True
+                return rm.group(0)
+            if not has_bg:
+                return rm.group(0)
+            cleaned = _BG_DECL_RE.sub("", decls)
+            if cleaned == decls:
+                return rm.group(0)
+            count += 1
+            return head + cleaned + tail
+
+        return open_tag + _STAGE_CARD_RULE_RE.sub(_rule_rep, body) + close_tag
+
+    return _STYLE_BLOCK_RE.sub(_fix_style, html), count
+
+
+def _fix_delayed_visible_fromto(html: str) -> tuple[str, int]:
+    """Auto-fix delayed non-exit `tl.fromTo(target, { autoAlpha: 0.55 ... }, ...)`
+    missing `immediateRender: false` (6b0fc5df F3#1) while ALSO prepending
+    `tl.set(target, { autoAlpha: 0 }, 0)` when `target` is not already hidden at
+    t=0 so the fix never collides with `fromto_immediate_render_false_unhidden`.
+    """
+    all_css = "\n".join(m.group(2) for m in _STYLE_BLOCK_RE.finditer(html))
+    count = 0
+
+    def _is_hidden_css(sel: str) -> bool:
+        toks = re.findall(r"[#.][A-Za-z_-][A-Za-z0-9_-]*", sel)
+        tail = toks[-1] if toks else sel.strip()
+        if not tail:
+            return False
+        pat = re.compile(rf"(?:^|[,\s]){re.escape(tail)}(?=[\s,{{:+~>]|$)[^{{]*\{{([^{{}}]+)\}}")
+        return any(
+            re.search(r"\bopacity\s*:\s*0(?![.\d])|\bvisibility\s*:\s*hidden\b", cm.group(1), re.I)
+            for cm in pat.finditer(all_css)
+        )
+
+    def _is_hidden_js_zero(body_clean: str, sel: str) -> bool:
+        esc = re.escape(sel.strip())
+        if re.search(
+            rf"\b(?:tl|timeline|gsap)\.set\s*\(\s*[\"'][^\"']*{esc}[^\"']*[\"']\s*,\s*\{{[^{{}}]*\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])[^{{}}]*\}}\s*(?:,\s*(?:0(?:\.0+)?|['\"](?:0|scene1)['\"]))?\s*\)",
+            body_clean,
+        ):
+            return True
+        for am in re.finditer(
+            r"\b(?:tl|timeline|gsap)\.set\s*\(\s*\[([^\]]+)\]\s*,\s*\{([^{}]+)\}(?:\s*,\s*([^)]+))?\)",
+            body_clean,
+        ):
+            if not re.search(r"\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])", am.group(2)):
+                continue
+            pos_s = (am.group(3) or "0").strip()
+            if not _ZERO_POS_RE.match(pos_s):
+                continue
+            if re.search(rf"[\"']{esc}[\"']", am.group(1)):
+                return True
+        return False
+
+    def _fix_script(m):
+        nonlocal count
+        open_tag, body, close_tag = m.group(1), m.group(2), m.group(3)
+        # Mask runtime helper block so we never edit __hf internals.
+        rt_spans = [(rm.start(), rm.end()) for rm in _HF_RUNTIME_BLOCK_RE.finditer(body)]
+        in_rt = lambda pos: any(a <= pos < b for a, b in rt_spans)
+
+        # Parse all top-level fromTo calls in this script
+        calls = []
+        for fm in _DEGENERATE_FROMTO_RE.finditer(body):
+            if in_rt(fm.start()):
+                continue
+            start_idx = fm.end()
+            depth = 1
+            in_str: str | None = None
+            args: list[tuple[int, int, str]] = []
+            arg_start = start_idx
+            i = start_idx
+            while i < len(body) and depth > 0:
+                ch = body[i]
+                if in_str:
+                    if ch == "\\":
+                        i += 2
+                        continue
+                    if ch == in_str:
+                        in_str = None
+                    i += 1
+                    continue
+                if ch in ("'", '"', "`"):
+                    in_str = ch
+                elif ch in ("(", "{", "["):
+                    depth += 1
+                elif ch in (")", "}", "]"):
+                    depth -= 1
+                    if depth == 0:
+                        args.append((arg_start, i, body[arg_start:i].strip()))
+                        break
+                elif ch == "," and depth == 1:
+                    args.append((arg_start, i, body[arg_start:i].strip()))
+                    arg_start = i + 1
+                i += 1
+            if depth == 0 and len(args) == 4:
+                calls.append((fm, i, args))
+
+        hidden_from = set()
+        for _fm, _end, args in calls:
+            if re.search(r"\b(?:autoAlpha|opacity)\s*:\s*0(?:\.0+)?(?![.\d])", args[1][2]):
+                hidden_from.add(args[0][2].strip())
+
+        edits: list[tuple[int, int, str]] = []
+        need_hide: list[tuple[int, str, str]] = []
+        added_hide_sels: set[str] = set()
+        for fm, end_i, args in calls:
+            t_arg, from_arg, to_arg, pos_arg = (a[2] for a in args)
+            if _ZERO_POS_RE.match(pos_arg.strip()):
+                continue
+            if "immediateRender" in from_arg or "immediateRender" in to_arg:
+                continue
+            a_m = re.search(r"\b(?:autoAlpha|opacity)\s*:\s*(0?\.[1-9]\d*|1(?:\.0+)?)\b", from_arg)
+            if not a_m:
+                continue
+            from_val = float(a_m.group(1))
+            to_hidden = bool(re.search(r"\b(?:autoAlpha|opacity)\s*:\s*0(?:\.0+)?(?![.\d])", to_arg))
+            is_clean_exit = (from_val >= 0.99) and to_hidden and (t_arg.strip() not in hidden_from)
+            if is_clean_exit:
+                continue
+            # Inject immediateRender: false into to_arg object literal
+            to_s, to_e = args[2][0], args[2][1]
+            raw_to = body[to_s:to_e]
+            close_brace = raw_to.rfind("}")
+            if close_brace < 0:
+                continue
+            prefix_inner = raw_to[:close_brace].rstrip()
+            sep = "" if prefix_inner.endswith(("{", ",")) else ", "
+            new_to = prefix_inner + sep + "immediateRender: false " + raw_to[close_brace:]
+            edits.append((to_s, to_e, new_to))
+            count += 1
+            # Co-fix: ensure simple selector is hidden at t=0
+            sm = _SIMPLE_QUOTED_SEL_RE.match(t_arg.strip())
+            if sm:
+                sel = sm.group(2).strip()
+                if sel not in added_hide_sels and not _is_hidden_css(sel) and not _is_hidden_js_zero(body, sel):
+                    added_hide_sels.add(sel)
+                    need_hide.append((fm.start(), fm.group(1), t_arg.strip()))
+
+        if not edits:
+            return m.group(0)
+        # Apply edits from right to left so offsets stay valid
+        new_body = body
+        hide_at: dict[int, list[str]] = {}
+        for pos, tl_var, t_lit in need_hide:
+            hide_at.setdefault(pos, []).append(f"{tl_var}.set({t_lit}, {{ autoAlpha: 0 }}, 0);\n")
+        combined = [(s, e, rep) for s, e, rep in edits]
+        for pos, stmts in hide_at.items():
+            combined.append((pos, pos, "".join(stmts)))
+        combined.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        for s, e, rep in combined:
+            new_body = new_body[:s] + rep + new_body[e:]
+        return open_tag + new_body + close_tag
+
+    next_html = _INLINE_SCRIPT_BLOCK_RE.sub(_fix_script, html)
+    return next_html, count
+
+
 def _normalize_frame_html(html: str) -> tuple[str, list[str]]:
     """Deterministic pre-selfcheck cleanup for mechanical hedge/worker typos."""
     notes: list[str] = []
@@ -777,6 +991,15 @@ def _normalize_frame_html(html: str) -> tuple[str, list[str]]:
     out, n_fromto = _rewrite_degenerate_delayed_fromto(out)
     if n_fromto:
         notes.append(f"degenerate-fromto-to-set={n_fromto}")
+    out, n_aria = _strip_container_aria_hidden(out)
+    if n_aria:
+        notes.append(f"container-aria-hidden-strip={n_aria}")
+    out, n_delayed = _fix_delayed_visible_fromto(out)
+    if n_delayed:
+        notes.append(f"delayed-fromto-imm-false={n_delayed}")
+    out, n_cardbg = _lock_stage_card_background(out)
+    if n_cardbg:
+        notes.append(f"stage-card-bg-lock={n_cardbg}")
     return out, notes
 
 
@@ -987,14 +1210,17 @@ def _worker_prompt(
             f"your `<template>…</template>` output; do NOT Read "
             f"`.hyperframes/frame-packets/{frame_id}.dispatch.md`).{rich_note}\n"
             f"- Thinking discipline: cap planning at <=12 short bullets (element roles + "
-            f"scene timestamps ONLY, <=400 words total) — NEVER draft raw CSS rules, "
-            f"HTML markup, SVG `<path d=\"…\">` / `viewBox` coordinate math, or GSAP "
-            f"`tl.*` code blocks inside thinking; NEVER run a mental `Potential selfcheck:` / "
-            f"`Potential issue:` audit loop or line-by-line CSS/JS review in thinking — "
-            f"emit `<template>…</template>` immediately after the <=12 planning bullets; "
-            f"the Python driver runs `frame-selfcheck.mjs` automatically in 0.1s. Use static "
-            f"CSS grid/flex (no `xPercent` track-panning math) and simple round SVG viewBox "
-            f"coords (`0 0 100 100` or `0 0 400 160`) directly on the first pass.\n"
+            f"scene timestamps ONLY, <=400 words total) — NEVER convert `cqw`/`cqh` to "
+            f"pixels (`1cqw = 10.8px`) or compute character-width pixel arithmetic "
+            f"(`19 chars * 0.44 * 72`) in thinking (rely on flex/grid + `max-width: 100%`); "
+            f"NEVER draft raw CSS rules, HTML markup, SVG `<path d=\"…\">` / `viewBox` "
+            f"coordinate math, or GSAP `tl.*` code blocks inside thinking; NEVER run a "
+            f"mental `Potential selfcheck:` / `Potential issue:` audit loop or line-by-line "
+            f"CSS/JS review in thinking — write the code ONCE directly inside "
+            f"`<template>…</template>` right after the <=12 bullets; the Python driver "
+            f"runs `frame-selfcheck.mjs` automatically in 0.1s. Use static CSS grid/flex "
+            f"(no `xPercent` track-panning math) and simple round SVG viewBox coords "
+            f"(`0 0 100 100` or `0 0 400 160`) directly on the first pass.\n"
             f"- Reply ONLY with the complete `<template>…</template>` fragment "
             f"(no markdown commentary; on unrecoverable failure reply only: "
             f"`fail {frame_id}: <reason>`).{skeleton_sec}"
@@ -1786,7 +2012,14 @@ def _build_frame_html_driver_pipeline(project_dir, logger):
             warmup_s = float(raw_warmup) if raw_warmup else DEFAULT_PREFIX_WARMUP_SECONDS
         except ValueError:
             warmup_s = DEFAULT_PREFIX_WARMUP_SECONDS
+        raw_stagger = os.environ.get(FRAME_HTML_STAGGER_ENV, "").strip()
+        try:
+            stagger_s = float(raw_stagger) if raw_stagger else DEFAULT_LAUNCH_STAGGER_SECONDS
+        except ValueError:
+            stagger_s = DEFAULT_LAUNCH_STAGGER_SECONDS
         for idx, fid in enumerate(frame_ids):
+            if idx >= 2 and stagger_s > 0 and running:
+                wait(list(running), timeout=stagger_s, return_when=FIRST_COMPLETED)
             attempts[fid] = 1
             submit(fid, 1, None, None, "normal")
             if idx == 0 and len(frame_ids) > 1 and warmup_s > 0:

@@ -48,11 +48,8 @@ _PROFILES: dict[str, dict[str, object]] = {
     },
     "storyboard": {
         "effort": "high", "thinking": "16000",
-        # Delivers ~3.4k tokens (STORYBOARD.md only; SCRIPT.md is derived in
-        # Python from voiceover fields), so 16000 leaves ~12k for thinking per
-        # turn — tight enough to kill the single-turn marathon thinking, 4x the
-        # deliverable so no truncation. Default driver runs 1-turn text-out
-        # (--tools "", max_turns=2); HTMLVIDEO_STORYBOARD_TEXT_OUT=0 uses Write.
+        # Delivers ~3.4k tokens (STORYBOARD.md) + thinking headroom; stays well
+        # under the 32k gateway cap so single-turn Write completes cleanly.
         "max_output": "16000",
         "max_turns": 8, "timeout": 1800, "deny_agent": True,
         "tools": "Write",
@@ -624,6 +621,89 @@ def _thinking_usage_fields(usage: dict) -> dict[str, object]:
     return out
 
 
+_RESTART_ROOT_RE = re.compile(r"<div\b[^>]*\bid=[\"']root[\"'][^>]*>", re.I)
+
+
+def _stitch_session_jsonl_text(
+    session_id: str,
+    project_dir: str,
+    config_dir: str,
+    current_result: str,
+    logger: logging.Logger,
+) -> str:
+    """Recover full assistant text from `<session_id>.jsonl` after `max_tokens` auto-continuation.
+
+    When `claude --print --output-format json` auto-continues after a `max_tokens`
+    chunk, `payload["result"]` contains ONLY the last assistant chunk.
+    - If `current_result` already restarted from `<template>` or `<div id="root"...`
+      (carrying its own `</script>`), do NOT prepend the truncated earlier chunk.
+    - If `current_result` is a mid-stream continuation (missing the opening root/head),
+      concatenate assistant text blocks across the continuation messages in order.
+    """
+    cur = current_result or ""
+    if "<template" in cur.lower() and "</template>" in cur.lower():
+        return cur
+    if _RESTART_ROOT_RE.search(cur) and "</script>" in cur.lower():
+        return cur
+    candidates = _session_jsonl_candidates(config_dir, project_dir, session_id)
+    if not candidates:
+        return cur
+    path = candidates[0]
+    try:
+        chunks: list[tuple[str | None, str, str | None]] = []  # (msg_id, text, stop_reason)
+        seen_pairs: set[tuple[str | None, str]] = set()
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    entry = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(entry, dict) or entry.get("type") != "assistant":
+                    continue
+                msg = entry.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                mid = msg.get("id")
+                stop = msg.get("stop_reason")
+                for blk in msg.get("content") or []:
+                    if isinstance(blk, dict) and blk.get("type") == "text":
+                        txt = blk.get("text")
+                        if isinstance(txt, str) and txt:
+                            pair = (mid, txt)
+                            if pair not in seen_pairs:
+                                seen_pairs.add(pair)
+                                chunks.append((mid, txt, stop))
+        if len(chunks) < 2:
+            return cur
+        # Only stitch starting from the last chunk that clearly restarts a document
+        # (if any), so we never prepend an abandoned truncated draft before a full restart.
+        start_idx = 0
+        for idx in range(1, len(chunks)):
+            head = chunks[idx][1].lstrip()
+            if (
+                head.lower().startswith("<template")
+                or head.startswith("---\n")
+                or (_RESTART_ROOT_RE.match(head) and "</script>" in chunks[idx][1].lower())
+            ):
+                start_idx = idx
+        stitched = "".join(t for _, t, _ in chunks[start_idx:])
+        if len(stitched) > len(cur):
+            logger.info(
+                "claude skill stitched %d continuation chunk(s) from session=%s (%d -> %d chars)",
+                len(chunks) - start_idx,
+                session_id,
+                len(cur),
+                len(stitched),
+            )
+            return stitched
+    except Exception as exc:
+        logger.debug("claude skill jsonl stitch skipped session=%s: %s", session_id, exc)
+    return cur
+
+
 def _log_parsed_result(
     logger: logging.Logger,
     skill: str,
@@ -631,6 +711,9 @@ def _log_parsed_result(
     stdout: str,
     label: str | None = None,
     output_cap: int = 0,
+    session_id: str | None = None,
+    project_dir: str | None = None,
+    config_dir: str | None = None,
 ) -> tuple[int, str]:
     tag = _log_label(label)
     payload = _extract_result_payload(stdout)
@@ -676,6 +759,15 @@ def _log_parsed_result(
     result = payload.get("result", "")
     if not isinstance(result, str):
         result = json.dumps(result, ensure_ascii=False)
+    if rc == 0 and is_error is not True and session_id and project_dir and config_dir and output_cap > 0:
+        try:
+            out_tok_stitch = int(usage.get("output_tokens") or 0)
+        except (TypeError, ValueError):
+            out_tok_stitch = 0
+        if out_tok_stitch > output_cap:
+            result = _stitch_session_jsonl_text(
+                session_id, project_dir, config_dir, result, logger
+            )
     logger.info(
         "claude skill result label=%s skill=%s result=%s",
         tag,
@@ -1118,6 +1210,8 @@ def _run_profile(
         # Timeout: rc 124 and result text "" — partial stdout is discarded
         # (nothing parseable survives the kill).
         return 124, ""
+    config_dir = env.get("CLAUDE_CONFIG_DIR") or os.path.join(
+        os.path.expanduser("~"), ".claude")
     return _log_parsed_result(
         logger,
         skill,
@@ -1125,6 +1219,9 @@ def _run_profile(
         stdout or "",
         label=label,
         output_cap=_output_token_limit(env),
+        session_id=session_id,
+        project_dir=project_dir,
+        config_dir=config_dir,
     )
 
 

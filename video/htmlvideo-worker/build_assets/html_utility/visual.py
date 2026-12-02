@@ -34,6 +34,7 @@ VISUAL_DESIGN_THINKING_ENV = "HTMLVIDEO_FRAME_VISUAL_DESIGN_THINKING_TOKENS"
 VISUAL_BLUEPRINT_MAX_CHARS_ENV = "HTMLVIDEO_FRAME_VISUAL_BLUEPRINT_MAX_CHARS"
 VISUAL_TRUNC_KILL_ENV = "HTMLVIDEO_FRAME_VISUAL_TRUNC_KILL"
 VISUAL_WARMUP_ENV = "HTMLVIDEO_VISUAL_WARMUP_SECONDS"
+VISUAL_STAGGER_ENV = "HTMLVIDEO_VISUAL_STAGGER_SECONDS"
 DEFAULT_MAX_WORKERS = 16
 MAX_RETRY_ROUNDS = 1
 DEFAULT_REPAIR_ROUNDS = 2
@@ -41,10 +42,12 @@ DEFAULT_REPAIR_ROUNDS = 2
 # shared-stage spec; 24000 avoids Turn-1 cap hits on adaptive-thinking Qianfan.
 DEFAULT_DESIGN_THINKING_TOKENS = 24000
 DEFAULT_BLUEPRINT_MAX_CHARS = 5000
-# P0-3 (6b0d1517, 6b0edeb0): Phase B on deepseek-v4.1-flash hits only the 768-token
-# system cache (0 shared user-prefix cache gain from staggering F1), so keep visual
-# warmup independent from frame_html at 0.0s; override via HTMLVIDEO_VISUAL_WARMUP_SECONDS.
-DEFAULT_PREFIX_WARMUP_SECONDS = 0.0
+# P1-1 (6b0fc5df): Phase B workers share an identical ~11.2k-char (~3k-token)
+# prefix (system + Video direction + rule catalog). Warm F1 for 1.8s and stagger
+# subsequent launches by 0.25s so siblings hit prefix cache instead of a 64ms burst
+# missing 9/9. Rollback: HTMLVIDEO_VISUAL_WARMUP_SECONDS=0 HTMLVIDEO_VISUAL_STAGGER_SECONDS=0.
+DEFAULT_PREFIX_WARMUP_SECONDS = 1.8
+DEFAULT_LAUNCH_STAGGER_SECONDS = 0.25
 # Blueprints built exclusively for multi-pane software/UI screencasts: Phase A
 # must not assign them to conceptual/checklist/editorial frames.
 UI_ONLY_BLUEPRINTS = frozenset({"panel-edit-live-sync", "cursor-ui-demo"})
@@ -1615,9 +1618,16 @@ def _run_frame_workers(
         warmup_s = float(raw_warmup) if raw_warmup else DEFAULT_PREFIX_WARMUP_SECONDS
     except ValueError:
         warmup_s = DEFAULT_PREFIX_WARMUP_SECONDS
+    raw_stagger = os.environ.get(VISUAL_STAGGER_ENV, "").strip()
+    try:
+        stagger_s = float(raw_stagger) if raw_stagger else DEFAULT_LAUNCH_STAGGER_SECONDS
+    except ValueError:
+        stagger_s = DEFAULT_LAUNCH_STAGGER_SECONDS
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         running: dict = {}
         for idx, fn in enumerate(order):
+            if idx >= 2 and stagger_s > 0 and running:
+                wait(list(running), timeout=stagger_s, return_when=FIRST_COMPLETED)
             fut = pool.submit(run_one, fn, 0, None)
             running[fut] = (fn, 0)
             if idx == 0 and len(order) > 1 and warmup_s > 0:
