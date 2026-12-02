@@ -1320,7 +1320,20 @@ function buildSharedStageMarkupAndCss(stageSpec, entry, tokens, dur, { isPortrai
   const accentCss = accentKeys
     .map((k) => {
       const lum = relativeLuminance(c[k]);
-      if (lum !== null && lum < 0.18) {
+      const darkAccent = lum !== null && lum < 0.18;
+      if (isHairline) {
+        // P2-1 (6b0fc5df): separate completed (`done`) from current (`active`)
+        // in single-accent editorial hairline mode — `active` takes the solid
+        // accent fill while `done` rests on a soft tinted tile with an accent
+        // border and crisp checkmark.
+        const activeRule = darkAccent
+          ? `.hf-stage-slot[data-accent="${k}"][data-state="active"], .hf-stage-slot[data-accent="${k}"][data-state="warn"] { background: ${c[k]}; border-color: ${c[k]}; color: ${lightSurface}; }\n.hf-stage-slot[data-accent="${k}"][data-state="active"] svg path, .hf-stage-slot[data-accent="${k}"][data-state="warn"] svg path { stroke: ${lightSurface}; }`
+          : `.hf-stage-slot[data-accent="${k}"][data-state="active"], .hf-stage-slot[data-accent="${k}"][data-state="warn"] { background: ${c[k]}; border-color: ${c[k]}; }`;
+        const doneBg = c.tile || dimSlotBg;
+        const doneRule = `.hf-stage-slot[data-accent="${k}"][data-state="done"] { background: ${doneBg}; border-color: ${c[k]}; color: ${ink}; }\n.hf-stage-slot[data-accent="${k}"][data-state="done"] .hf-stage-check path { stroke: ${c[k]}; }`;
+        return `${activeRule}\n${doneRule}`;
+      }
+      if (darkAccent) {
         return `.hf-stage-slot[data-accent="${k}"]:not([data-state="dim"]) { background: ${c[k]}; color: ${lightSurface}; }\n.hf-stage-slot[data-accent="${k}"]:not([data-state="dim"]) svg path { stroke: ${lightSurface}; }`;
       }
       return `.hf-stage-slot[data-accent="${k}"]:not([data-state="dim"]) { background: ${c[k]}; }`;
