@@ -20,7 +20,7 @@ CWD = "/tmp/htmlvideo-proj"
 # Tuple: effort, thinking, max_turns, timeout, deny_agent, max_output, tools
 _PROFILES = {
     "intent": ("medium", "12000", "4", 1800, True, "12000", ""),
-    "storyboard": ("high", "16000", "8", 1800, True, "16000", "Write"),
+    "storyboard": ("medium", "20000", "8", 1800, True, "20000", "Write"),
     "visual_design": ("medium", "24000", "1", 1800, True, "24000", ""),
     "visual": ("medium", "20000", "1", 1800, True, "20000", ""),
     "visual_legacy": ("high", "64000", "100", 1800, True, "32000", None),
@@ -233,7 +233,7 @@ class RunClaudeTests(unittest.TestCase):
         self.assertEqual(_resolve_profile("intent", logger)["max_output"], "12000")
         self.assertEqual(_resolve_profile("visual_design", logger)["max_output"], "24000")
         self.assertEqual(_resolve_profile("visual", logger)["max_output"], "20000")
-        self.assertEqual(_resolve_profile("storyboard", logger)["max_output"], "16000")
+        self.assertEqual(_resolve_profile("storyboard", logger)["max_output"], "20000")
         # 2026-11-26 (6b0795df): verify cap aligned with its 32000 thinking budget
         self.assertEqual(_resolve_profile("verify", logger)["max_output"], "32000")
 
@@ -400,7 +400,7 @@ class RunClaudeTests(unittest.TestCase):
         _, logs, cmd, kwargs = self._invoke(skill="storyboard")
         self.assertEqual(cmd[cmd.index("--max-turns") + 1], "8")
         self.assertIn("timeout=1800", "\n".join(logs.output))
-        self.assertEqual(kwargs["env"]["MAX_THINKING_TOKENS"], "16000")
+        self.assertEqual(kwargs["env"]["MAX_THINKING_TOKENS"], "20000")
         joined = "\n".join(logs.output)
         self.assertIn("invalid HTMLVIDEO_CLAUDE_STORYBOARD_MAX_TURNS", joined)
         self.assertIn("invalid HTMLVIDEO_CLAUDE_STORYBOARD_TIMEOUT", joined)
@@ -1070,6 +1070,81 @@ class Stage1To3RegressionTests(unittest.TestCase):
                 td, snap, logging.getLogger("test.verify"),
             )
             self.assertEqual(reverted2, [])
+
+
+class ContinuationStitchTests(unittest.TestCase):
+    def test_mid_stream_max_tokens_continuation_stitches_jsonl_chunks(self) -> None:
+        import re
+        import shutil
+        import tempfile
+        from html_utility.claude_cli import _log_parsed_result
+
+        tmp = tempfile.mkdtemp(prefix="cli-stitch-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        proj = os.path.join(tmp, "proj")
+        cfg = os.path.join(tmp, "claude_cfg")
+        os.makedirs(proj, exist_ok=True)
+        slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(proj))
+        sdir = os.path.join(cfg, "projects", slug)
+        os.makedirs(sdir, exist_ok=True)
+        sid = "sess-mid-split"
+        part1 = '<template>\n<div id="root" data-composition-id="03-f" data-duration="5"><div class="clip bg" data-start="0" data-duration="5" data-track-index="0"></div></div>\n<style>.bg{position:absolute;'
+        part2 = 'inset:0;}</style>\n<script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>\n<script>window.__timelines={};window.__timelines["03-f"]=gsap.timeline({paused:true});</script>\n</template>'
+        with open(os.path.join(sdir, f"{sid}.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "type": "assistant",
+                "message": {"id": "m1", "stop_reason": "max_tokens", "content": [{"type": "text", "text": part1}]},
+            }) + "\n")
+            fh.write(json.dumps({
+                "type": "assistant",
+                "message": {"id": "m2", "stop_reason": "end_turn", "content": [{"type": "text", "text": part2}]},
+            }) + "\n")
+        stdout = _result_json(result=part2, usage={"output_tokens": 26000})
+        logger = logging.getLogger("test.cli.stitch")
+        rc, res = _log_parsed_result(
+            logger, "frame_html", 0, stdout, label="03-f",
+            output_cap=24000, session_id=sid, project_dir=proj, config_dir=cfg,
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(res.startswith("<template>"))
+        self.assertIn("position:absolute;inset:0;", res)
+        self.assertTrue(res.endswith("</template>"))
+
+    def test_restart_from_root_continuation_does_not_prepend_abandoned_chunk(self) -> None:
+        import re
+        import shutil
+        import tempfile
+        from html_utility.claude_cli import _log_parsed_result
+
+        tmp = tempfile.mkdtemp(prefix="cli-restart-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        proj = os.path.join(tmp, "proj")
+        cfg = os.path.join(tmp, "claude_cfg")
+        os.makedirs(proj, exist_ok=True)
+        slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(proj))
+        sdir = os.path.join(cfg, "projects", slug)
+        os.makedirs(sdir, exist_ok=True)
+        sid = "sess-restart"
+        part1 = '<template>\n<div id="root" data-composition-id="03-f" data-duration="5"></div><style>.abandoned{display:flex'
+        part2 = '\n<div id="root" data-composition-id="03-f" data-duration="5"><div class="clip bg" data-start="0" data-duration="5" data-track-index="0"></div></div>\n<style>.bg{position:absolute;inset:0;}</style>\n<script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>\n<script>window.__timelines={};window.__timelines["03-f"]=gsap.timeline({paused:true});</script>\n</template>'
+        with open(os.path.join(sdir, f"{sid}.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "type": "assistant",
+                "message": {"id": "m1", "stop_reason": "max_tokens", "content": [{"type": "text", "text": part1}]},
+            }) + "\n")
+            fh.write(json.dumps({
+                "type": "assistant",
+                "message": {"id": "m2", "stop_reason": "end_turn", "content": [{"type": "text", "text": part2}]},
+            }) + "\n")
+        stdout = _result_json(result=part2, usage={"output_tokens": 26000})
+        logger = logging.getLogger("test.cli.restart")
+        rc, res = _log_parsed_result(
+            logger, "frame_html", 0, stdout, label="03-f",
+            output_cap=24000, session_id=sid, project_dir=proj, config_dir=cfg,
+        )
+        self.assertEqual(rc, 0)
+        self.assertNotIn(".abandoned", res)
+        self.assertEqual(res, part2)
 
 
 if __name__ == "__main__":

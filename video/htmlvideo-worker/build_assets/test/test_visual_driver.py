@@ -602,7 +602,7 @@ class PromptShapeTest(unittest.TestCase):
         self.assertIn("**Shared stage**", p)
         self.assertIn("COMPLETE numbered list of short slot labels", p)
         self.assertIn("NEVER design, mention, or place an in-frame caption band", p)
-        self.assertIn("ALL candy tokens", p)
+        self.assertIn("bright/pastel accent tokens from `frame.md`", p)
         self.assertIn("ONE static per-frame rail", p)
         self.assertIn("F2→F3", p)
         self.assertIn("parser-anchor", p)
@@ -1249,8 +1249,9 @@ class SharedStageAndHedgeOptimizationTest(unittest.TestCase):
         from html_utility import frame_html as fh
         self.assertEqual(fh.DEFAULT_HEDGE_EFFORT, "low")
         self.assertEqual(fh.DEFAULT_MAX_HEDGES, 9)
-        self.assertEqual(fh.DEFAULT_HEDGE_AFTER, 120)
-        self.assertEqual(fh.HEDGE_TIMEOUT, 180)
+        self.assertEqual(fh.DEFAULT_HEDGE_AFTER, 95)
+        self.assertEqual(fh.HEDGE_TIMEOUT, 240)
+        self.assertEqual(fh.HEDGE_MAX_OUTPUT, "32000")
         prompt = fh._worker_prompt(
             "01-hook", skeleton_mode=False, dispatch_text="# Dispatch: 01-hook\n", text_out=True
         )
@@ -1262,11 +1263,15 @@ class SharedStageAndHedgeOptimizationTest(unittest.TestCase):
         self.assertIn("NEVER set `white-space: nowrap` on multi-word sentences", prompt)
         self.assertIn("never ghost side-by-side", prompt)
         self.assertIn('<svg preserveAspectRatio="none">', prompt)
-        # P0-2 / P0-3 / P1-2 (6b0d1517) assertions
+        # P0-2 / P0-3 / P1-1 / P1-4 (6b0edeb0) assertions
         self.assertEqual(vis.DEFAULT_PREFIX_WARMUP_SECONDS, 0.0)
-        self.assertEqual(fh.DEFAULT_PREFIX_WARMUP_SECONDS, 1.5)
+        self.assertEqual(vis.VISUAL_WARMUP_ENV, "HTMLVIDEO_VISUAL_WARMUP_SECONDS")
+        self.assertEqual(fh.DEFAULT_PREFIX_WARMUP_SECONDS, 3.5)
+        self.assertEqual(fh.FRAME_HTML_WARMUP_ENV, "HTMLVIDEO_FRAME_HTML_WARMUP_SECONDS")
         self.assertIn("ALL candies — coral `#E85D4E`", prompt)
         self.assertIn("<=12 short bullets", prompt)
+        self.assertIn("Potential selfcheck:", prompt)
+        self.assertIn("flex: 1 1 0; width: 0; min-width: 0;", prompt)
 
         # P1-4: _minimal_dispatch_text keeps compact snippets by default, strips full & blueprint
         snip_dispatch = (
@@ -1289,6 +1294,43 @@ class SharedStageAndHedgeOptimizationTest(unittest.TestCase):
         kept_full = fh._minimal_dispatch_text(full_dispatch, keep_snippets=True)
         self.assertNotIn("Huge full recipe text", kept_full)
         self.assertIn("Omitted in minimal-motion fallback", kept_full)
+
+    def test_tokens_to_prose_prefers_cqw_over_px_and_portrait_stage_coercion(self):
+        tokens = (
+            "colors:\n"
+            '  ink: "#141413"\n'
+            '  cream: "#FAF9F5"\n'
+            "typography:\n"
+            '  kicker: { fontFamily: "JetBrains Mono", px: 28, cqw: 1.46, weight: 500 }\n'
+            '  mono-label: { fontFamily: "JetBrains Mono", px: 26, cqw: 1.35, weight: 500 }\n'
+            '  legacy-px: { fontFamily: "Inter", px: 24, weight: 400 }\n'
+        )
+        prose = vis._tokens_to_prose(tokens)
+        self.assertIn("kicker 1.46cqw", prose)
+        self.assertIn("mono-label 1.35cqw", prose)
+        self.assertNotIn("28cqw", prose)
+        self.assertNotIn("26cqw", prose)
+        self.assertIn("legacy-px 24px", prose)
+
+        # Portrait preamble bans left-rail-right-card and normalizer coerces it
+        p_port = vis._build_design_prompt(
+            "---\nformat: 1080x1920\n---", ["1", "2"], tokens, frozenset({"compose"}),
+        )
+        self.assertIn("NEVER choose `left-rail-right-card`", p_port)
+        self.assertIn("warn:<warning_accent>", p_port)
+
+        raw_contract = (
+            "Creative body.\n\n## Blueprint assignment\nF1 = compose (Adapt)\n\n"
+            "## Shared stage spec\n"
+            "layout: left-rail-right-card\n"
+            "title: Steps\n"
+            "slots: 01 A | 02 B\n"
+            "F1: left-rail-right-card [active:coral, dim]\n"
+        )
+        norm = vis._normalize_design_contract(raw_contract, is_portrait=True)
+        self.assertIn("layout: top-stepper-center-card", norm)
+        self.assertIn("F1: top-stepper-center-card [active:coral, dim]", norm)
+        self.assertNotIn("left-rail-right-card", norm)
 
 
 if __name__ == "__main__":

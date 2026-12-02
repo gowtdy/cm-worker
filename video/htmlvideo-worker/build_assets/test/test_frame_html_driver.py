@@ -1003,3 +1003,41 @@ class TextOutAndPrefixCacheTest(unittest.TestCase):
         cleaned2, notes2 = fh._normalize_frame_html(cleaned)
         self.assertEqual(cleaned2, cleaned)
         self.assertEqual(notes2, [])
+
+    def test_extract_template_html_continuation_fallback_passes_selfcheck(self):
+        import subprocess
+        # Mirrors 6b0edeb0 03#1-hedge: opening `<template>` dropped after max_tokens continuation
+        dropped_open = (
+            '\n  <div id="root" data-composition-id="03-one-brief" data-width="1080" data-height="1920" data-duration="5">\n'
+            '    <div class="clip bg" data-start="0" data-duration="5" data-track-index="0"></div>\n'
+            '  </div>\n'
+            '  <style>#root{width:100cqw;height:100cqh;}.bg{position:absolute;inset:0;background:#FAF9F5;}</style>\n'
+            '  <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>\n'
+            '  <script>window.__timelines=window.__timelines||{};window.__timelines["03-one-brief"]=gsap.timeline({paused:true});</script>\n'
+            '</template>'
+        )
+        extracted = fh._extract_template_html(dropped_open)
+        self.assertIsNotNone(extracted)
+        self.assertTrue(extracted.startswith("<template>"))
+        self.assertTrue(extracted.endswith("</template>"))
+
+        # Also recovers when BOTH <template> and </template> are omitted around a full root+script
+        dropped_both = dropped_open.replace("</template>", "").strip()
+        extracted2 = fh._extract_template_html(dropped_both)
+        self.assertIsNotNone(extracted2)
+        self.assertTrue(extracted2.startswith("<template>"))
+        self.assertTrue(extracted2.endswith("</template>"))
+
+        # Must pass real frame-selfcheck.mjs
+        d = make_project(skeleton=True)
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        fp = os.path.join(d, "compositions", "frames", "03-one-brief.html")
+        self.assertTrue(fh._extract_and_write_frame_html(fp, dropped_open))
+        proc = subprocess.run(
+            ["node", "/app/scripts/frame-selfcheck.mjs", fp],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # Incomplete fragment without </script> must still return None
+        self.assertIsNone(fh._extract_template_html('<div id="root" data-composition-id="03-x"></div>'))

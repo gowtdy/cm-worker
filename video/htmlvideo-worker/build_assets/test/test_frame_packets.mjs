@@ -1235,8 +1235,10 @@ Scene 1 (0.0–5.0s): scorecard.
   assert.ok(f1Skel.includes('data-slot-index="1" data-state="dim" data-accent="coral"'), "slot 1 dim must inherit column accent coral");
   assert.ok(f1Skel.includes('data-slot-index="2" data-state="dim" data-accent="sky"'), "slot 2 dim must inherit column accent sky");
   assert.ok(f1Skel.includes('data-slot-index="3" data-state="dim" data-accent="lime"'), "slot 3 dim must inherit column accent lime");
-  assert.ok(f1Skel.includes('class="hf-stage-warn"'), "shared stage slot must include coral warning icon");
-  assert.ok(f1Skel.includes('.hf-stage-slot[data-state="done"][data-accent="coral"] .hf-stage-warn { display: block; }'), "done:coral slot must show warning X icon instead of check");
+  assert.ok(f1Skel.includes('class="hf-stage-warn"'), "shared stage slot must include warn icon");
+  assert.ok(!f1Skel.includes('.hf-stage-slot[data-state="done"][data-accent="coral"] .hf-stage-warn'), "done:coral must show check, NOT warn X");
+  assert.ok(f1Skel.includes('.hf-stage-slot[data-state="warn"] .hf-stage-warn { display: block; }'), "only data-state=warn shows warn X");
+  assert.ok(f1Skel.includes('.hf-stage-slot[data-state="warn"] .hf-stage-dot { display: none; }'), "warn hides dot");
   const fpCoreA = readFileSync(join(ROOT, "skills", "hyperframes-core", "scripts", "lib", "frame-packets-core.mjs"));
   const fpCoreB = readFileSync(join(ROOT, ".claude", "skills", "hyperframes-core", "scripts", "lib", "frame-packets-core.mjs"));
   assert.ok(fpCoreA.equals(fpCoreB), "frame-packets-core.mjs skill copies out of sync");
@@ -1489,6 +1491,117 @@ tl.fromTo(".f7-row", { autoAlpha: 0 }, { autoAlpha: 1, duration: 0.4 }, 5.5);
   const audioB = readFileSync(join(ROOT, ".claude", "skills", "media-use", "audio", "scripts", "audio_aiflow.mjs"), "utf8");
   assert.strictEqual(audioA, audioB, "audio_aiflow.mjs skills/ and .claude/skills/ mirrors must match byte-for-byte");
   assert.ok(/HYPERFRAMES_TTS_CONCURRENCY\)\s*\|\|\s*2\b/.test(audioA), "audio_aiflow.mjs default ttsConcurrency must be 2");
+
+  // 2026-12-02 (6b0edeb0 P0-1 + P1-3):
+  // 1) warn state parsing & done:coral checkmark isolation
+  // 2) code-editorial hairline surface/shadow/no-candy-leak vs capsule neobrutal
+  // 3) portrait 1080x1920 left-rail-right-card -> portrait top-stepper-center-card (88cqw)
+  // 4) MOTION_BANS bounce conflict + recipe snippet back.out sanitization
+  // 5) card_morph_empty_gap on real 09-paste-pick-export.html & fixed copy passes
+  {
+    const dirEd = mkdtempSync(join(tmpdir(), "fp-ed-portrait-"));
+    const edSb = [
+      "## Video direction",
+      "**Negative list**: No bounce, no bouncy springs, no elastic overshoot.",
+      "## Shared stage spec",
+      "layout: left-rail-right-card",
+      "title: From brief to launch",
+      "slots: 01 Brief | 02 Look | 03 Export",
+      "F1: [done:coral, active:coral, dim]",
+      "F2: [done:coral, warn:coral, dim]",
+      "## Frame 1 — Paste",
+      "- duration: 6s",
+      "- src: compositions/frames/01-paste.html",
+      "- rules: scale-swap-transition",
+      "Scene 1 (0.0-6.0s): Morph card with scale-swap-transition.",
+      "## Frame 2 — Warn",
+      "- duration: 6s",
+      "- src: compositions/frames/02-warn.html",
+      "Scene 1 (0.0-6.0s): Anti-pattern slot warning.",
+    ].join("\n");
+    const edFrameMd = [
+      "---",
+      "version: alpha",
+      "colors:",
+      '  ink: "#141413"',
+      '  cream: "#FAF9F5"',
+      '  tile: "#EFE9DE"',
+      '  coral: "#CC785C"',
+      '  navy: "#181715"',
+      'borders: { hairline: "1px solid ink@12%" }',
+      'shadows: { card: "0 1px 3px ink@8%, 0 4px 16px ink@4%" }',
+      "typography:",
+      '  body: { fontFamily: "Inter", cqw: 1.5 }',
+      "---",
+    ].join("\n");
+    writeFileSync(join(dirEd, "STORYBOARD.md"), edSb);
+    writeFileSync(join(dirEd, "frame.md"), edFrameMd);
+    const edFrames = core.splitFrames(edSb).map((f) => ({ ...f, frameId: core.frameId(f) }));
+    const edSkels = core.buildSkeletons({
+      projectDir: dirEd, frames: edFrames, canvas: { width: 1080, height: 1920 }, storyboard: edSb,
+    });
+    const f1Ed = readFileSync(edSkels[0].path, "utf8");
+    const f2Ed = readFileSync(edSkels[1].path, "utf8");
+    assert.ok(f1Ed.includes('data-stage-layout="top-stepper-center-card"'), "portrait left-rail must coerce to top-stepper-center-card");
+    assert.ok(f1Ed.includes("#stage-card { position: absolute; left: 6cqw; top: 17.5cqh; width: 88cqw;"), "portrait #stage-card must be 88cqw wide");
+    assert.ok(f1Ed.includes("font-size: 2.0cqw;") && f1Ed.includes("font-size: 2.15cqw;"), "portrait stage typography must scale up");
+    assert.ok(f1Ed.includes("1px solid rgba(20, 20, 19, 0.14)"), "code-editorial stage must use 1px hairline border");
+    assert.ok(!f1Ed.includes("3px solid"), "code-editorial stage must NOT use 3px neobrutal border");
+    assert.ok(!f1Ed.includes("#C9B6F2") && !f1Ed.includes("#C8E870"), "code-editorial stage must NOT leak capsule candy hexes");
+    assert.ok(f1Ed.includes('data-slot-index="1" data-state="done" data-accent="coral"'), "done:coral preserves done state");
+    assert.ok(f2Ed.includes('data-slot-index="2" data-state="warn" data-accent="coral"'), "warn:coral parses as data-state=warn");
+
+    // Bounce conflict resolution + recipe snippet sanitization
+    const edDocs = core.buildDispatchDocs({
+      projectDir: dirEd,
+      frames: edFrames,
+      outDir: join(dirEd, "pkts"),
+      animationDir: join(ROOT, "skills", "hyperframes-animation"),
+      cardPath: join(ROOT, "skills", "aiflow-build-frame-html", "sub-agents", "frame-worker-card.md"),
+      frameMdPath: join(dirEd, "frame.md"),
+      storyboard: edSb,
+    });
+    const f1Disp = readFileSync(edDocs[0].path, "utf8");
+    const recipePart = f1Disp.split("\n## Resolved conflicts\n")[0];
+    assert.ok(f1Disp.includes("negative-list-bounce"), "bounce ban + scale-swap-transition must emit negative-list-bounce ruling");
+    assert.ok(!recipePart.includes("back.out(${BOUNCE_FACTOR})"), "inlined recipe snippet must sanitize back.out when bounce is banned");
+    assert.ok(recipePart.includes('"power3.out"'), "sanitized recipe snippet must use power3.out");
+
+    // card_morph_empty_gap catches F9 empty CTA shell and passes once children reveal with container
+    const badCta = join(dirEd, "09-bad-cta.html");
+    const goodCta = join(dirEd, "09-good-cta.html");
+    const ctaTpl = (fid, sealAt, labelAt) => `<template>
+<div id="root" data-composition-id="${fid}" data-width="1080" data-height="1920" data-duration="6.374">
+  <div class="clip bg" data-start="0" data-duration="6.374" data-track-index="0"></div>
+  <div id="09-cta" class="09-cta">
+    <div id="09-cta-seal" class="09-cta-seal">✱</div>
+    <div id="09-cta-label" class="09-cta-label">Export today</div>
+  </div>
+</div>
+<style>.bg{position:absolute;inset:0;}</style>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+<script>
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+window.__timelines["${fid}"] = tl;
+const ctaEl = document.getElementById("09-cta");
+const sealEl = document.getElementById("09-cta-seal");
+const labelEl = document.getElementById("09-cta-label");
+tl.set(ctaEl, { autoAlpha: 0 }, 0);
+tl.set([sealEl, labelEl], { autoAlpha: 0 }, 0);
+tl.fromTo(ctaEl, { autoAlpha: 0, scale: 0.84 }, { autoAlpha: 1, scale: 1, duration: 0.6, immediateRender: false }, 2.95);
+tl.fromTo(sealEl, { autoAlpha: 0 }, { autoAlpha: 1, duration: 0.4, immediateRender: false }, ${sealAt});
+tl.fromTo(labelEl, { autoAlpha: 0 }, { autoAlpha: 1, duration: 0.4, immediateRender: false }, ${labelAt});
+</script>
+</template>`;
+    writeFileSync(badCta, ctaTpl("09-bad-cta", 3.28, 3.42));
+    writeFileSync(goodCta, ctaTpl("09-good-cta", 2.95, 3.05));
+    const rBadCta = spawnSync("node", [join(ROOT, "scripts", "frame-selfcheck.mjs"), badCta], { encoding: "utf8" });
+    assert.notStrictEqual(rBadCta.status, 0, "0.33s mid-frame CTA empty gap must fail");
+    assert.ok(rBadCta.stderr.includes("card_morph_empty_gap"), rBadCta.stderr);
+    const rGoodCta = spawnSync("node", [join(ROOT, "scripts", "frame-selfcheck.mjs"), goodCta], { encoding: "utf8" });
+    assert.strictEqual(rGoodCta.status, 0, rGoodCta.stderr);
+  }
 
   console.log("shared stage skeletons + __hf runtime + selfcheck syntax/placeholder/center/data-prop/non-transform gates OK");
 }
