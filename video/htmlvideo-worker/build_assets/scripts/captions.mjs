@@ -53,6 +53,245 @@ const flag = (argv, name, def) => {
 };
 const r3 = (x) => Number(x.toFixed(3));
 
+// ── script-to-ASR deterministic alignment (P0-4) ─────────────────────────────
+const ALIGN_MIN_COVERAGE = 0.6;
+const BARE_PUNCT_RE = /^[.?!,;:—–-]+$/;
+
+function captionsAlignEnabled() {
+  const raw = String(process.env.HTMLVIDEO_CAPTIONS_ALIGN_SCRIPT ?? "1").trim().toLowerCase();
+  return !["0", "false", "off", "no"].includes(raw);
+}
+
+function normWord(s) {
+  return String(s ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function levenshtein(a, b) {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = new Array(n + 1);
+  let curr = new Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    [prev, curr] = [curr, prev];
+  }
+  return prev[n];
+}
+
+function tokenSim(a, b) {
+  const na = normWord(a);
+  const nb = normWord(b);
+  if (!na && !nb) return 1;
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  const d = levenshtein(na, nb);
+  return 1 - d / Math.max(na.length, nb.length);
+}
+
+function tokenizeScript(scriptText) {
+  const raw = String(scriptText ?? "").trim().split(/\s+/).filter(Boolean);
+  const out = [];
+  for (const tok of raw) {
+    if (BARE_PUNCT_RE.test(tok)) {
+      if (out.length > 0) {
+        const sep = /^[—–-]$/.test(tok) ? " " : "";
+        out[out.length - 1] = `${out[out.length - 1]}${sep}${tok}`;
+      }
+      continue;
+    }
+    out.push(tok);
+  }
+  return out;
+}
+
+function cleanAsrFallback(asrWords) {
+  const cleaned = [];
+  for (const w of asrWords) {
+    const t = String(w.text ?? "").trim();
+    if (!t || BARE_PUNCT_RE.test(t)) continue;
+    if (cleaned.length > 0 && /^-[A-Za-z0-9]/.test(t)) {
+      cleaned[cleaned.length - 1] = {
+        ...cleaned[cleaned.length - 1],
+        text: cleaned[cleaned.length - 1].text + t,
+        end: w.end,
+      };
+    } else {
+      cleaned.push({ text: t, start: w.start, end: w.end });
+    }
+  }
+  return cleaned;
+}
+
+/**
+ * Align frame-relative ASR words to authoritative STORYBOARD voiceover tokens
+ * using Needleman-Wunsch DP (1:1, N:1 merge, 1:N proportional split).
+ * Falls back to cleaned ASR words if coverage < 60% or inputs are empty.
+ */
+export function alignWordsToScript(asrWords, scriptText) {
+  const usable = (asrWords || [])
+    .map((w) => ({
+      text: String(w.text ?? "").trim(),
+      start: Number(w.start),
+      end: Number(w.end),
+    }))
+    .filter((w) => w.text && !BARE_PUNCT_RE.test(w.text) && Number.isFinite(w.start) && Number.isFinite(w.end));
+  if (usable.length === 0) return [];
+  const scriptTokens = tokenizeScript(scriptText);
+  if (scriptTokens.length === 0) return cleanAsrFallback(usable);
+
+  const M = scriptTokens.length;
+  const N = usable.length;
+  const NEG_INF = -1e9;
+  const dp = Array.from({ length: M + 1 }, () => new Float64Array(N + 1).fill(NEG_INF));
+  const op = Array.from({ length: M + 1 }, () => new Array(N + 1).fill(null));
+  dp[0][0] = 0;
+
+  const DEL_PENALTY = -1.2;
+  const INS_PENALTY = -1.2;
+
+  for (let i = 0; i <= M; i++) {
+    for (let j = 0; j <= N; j++) {
+      const cur = dp[i][j];
+      if (cur <= NEG_INF / 2) continue;
+      // 1:0 script token unmatched
+      if (i + 1 <= M && cur + DEL_PENALTY > dp[i + 1][j]) {
+        dp[i + 1][j] = cur + DEL_PENALTY;
+        op[i + 1][j] = [1, 0, 0];
+      }
+      // 0:1 extra ASR token skipped
+      if (j + 1 <= N && cur + INS_PENALTY > dp[i][j + 1]) {
+        dp[i][j + 1] = cur + INS_PENALTY;
+        op[i][j + 1] = [0, 1, 0];
+      }
+      // 1:1 match / substitution
+      if (i + 1 <= M && j + 1 <= N) {
+        const s = tokenSim(scriptTokens[i], usable[j].text);
+        const gain = s === 1 ? 3.0 : s >= 0.5 ? 2.5 * s : -0.4 + 1.5 * s;
+        if (cur + gain > dp[i + 1][j + 1]) {
+          dp[i + 1][j + 1] = cur + gain;
+          op[i + 1][j + 1] = [1, 1, s];
+        }
+      }
+      // 1:k merge (k ASR tokens -> 1 script token: e.g. ["on","-brand"]->"on-brand", ["16",".9"]->"16:9")
+      if (i + 1 <= M) {
+        for (let k = 2; k <= 3 && j + k <= N; k++) {
+          let merged = "";
+          for (let t = 0; t < k; t++) merged += usable[j + t].text;
+          const s = tokenSim(scriptTokens[i], merged);
+          if (s >= 0.6) {
+            const gain = 3.2 * k * s - 0.1;
+            if (cur + gain > dp[i + 1][j + k]) {
+              dp[i + 1][j + k] = cur + gain;
+              op[i + 1][j + k] = [1, k, s];
+            }
+          }
+        }
+      }
+      // k:1 split (1 ASR token -> k script tokens, proportional split)
+      if (j + 1 <= N) {
+        for (let k = 2; k <= 3 && i + k <= M; k++) {
+          let merged = "";
+          for (let t = 0; t < k; t++) merged += scriptTokens[i + t];
+          const s = tokenSim(merged, usable[j].text);
+          if (s >= 0.6) {
+            const gain = 3.2 * k * s - 0.1;
+            if (cur + gain > dp[i + k][j + 1]) {
+              dp[i + k][j + 1] = cur + gain;
+              op[i + k][j + 1] = [k, 1, s];
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Backtrack alignment path
+  const steps = [];
+  let ci = M;
+  let cj = N;
+  while (ci > 0 || cj > 0) {
+    const step = op[ci][cj];
+    if (!step) return cleanAsrFallback(usable);
+    const [di, dj, s] = step;
+    steps.push({ i0: ci - di, di, j0: cj - dj, dj, s });
+    ci -= di;
+    cj -= dj;
+  }
+  steps.reverse();
+
+  let strongMatched = 0;
+  const aligned = [];
+  for (const st of steps) {
+    if (st.di === 0) continue; // skip spurious ASR token
+    if (st.dj === 0) {
+      // Unmatched script word: mark for timestamp interpolation
+      aligned.push({ text: scriptTokens[st.i0], start: null, end: null });
+      continue;
+    }
+    if (st.di === 1 && st.dj >= 1) {
+      if (st.s >= 0.5) strongMatched += 1;
+      aligned.push({
+        text: scriptTokens[st.i0],
+        start: usable[st.j0].start,
+        end: usable[st.j0 + st.dj - 1].end,
+      });
+    } else if (st.di > 1 && st.dj === 1) {
+      if (st.s >= 0.5) strongMatched += st.di;
+      const w = usable[st.j0];
+      const dur = Math.max(0, w.end - w.start);
+      const lens = [];
+      let totalLen = 0;
+      for (let t = 0; t < st.di; t++) {
+        const l = Math.max(1, normWord(scriptTokens[st.i0 + t]).length);
+        lens.push(l);
+        totalLen += l;
+      }
+      let cursor = w.start;
+      for (let t = 0; t < st.di; t++) {
+        const sliceEnd = t === st.di - 1 ? w.end : cursor + (dur * lens[t]) / totalLen;
+        aligned.push({
+          text: scriptTokens[st.i0 + t],
+          start: r3(cursor),
+          end: r3(sliceEnd),
+        });
+        cursor = sliceEnd;
+      }
+    }
+  }
+
+  const coverage = strongMatched / M;
+  if (coverage < ALIGN_MIN_COVERAGE) {
+    return cleanAsrFallback(usable);
+  }
+
+  // Interpolate any 1:0 unmatched script words from neighbor timestamps
+  for (let idx = 0; idx < aligned.length; idx++) {
+    if (aligned[idx].start != null) continue;
+    let prevEnd = null;
+    for (let p = idx - 1; p >= 0; p--) {
+      if (aligned[p].end != null) { prevEnd = aligned[p].end; break; }
+    }
+    let nextStart = null;
+    for (let q = idx + 1; q < aligned.length; q++) {
+      if (aligned[q].start != null) { nextStart = aligned[q].start; break; }
+    }
+    const t0 = prevEnd ?? nextStart ?? usable[0].start;
+    const t1 = nextStart != null && nextStart >= t0 ? nextStart : t0;
+    aligned[idx].start = r3(t0);
+    aligned[idx].end = r3(t1);
+  }
+
+  return aligned;
+}
+
 // ── grouping params ───────────────────────────────────────────────────────────
 const SILENCE_GAP = 0.18; // s of silence between words → split
 const TAIL_PAD = 0.12; // s the group lingers after its last word
@@ -97,25 +336,34 @@ function runBuild(argv) {
   const meta = JSON.parse(readFileSync(audioMetaPath, "utf8"));
   if (!Array.isArray(meta.voices) || meta.voices.length === 0) skip("no narration");
 
-  // cumulative frame starts (by frame number) + total duration, from STORYBOARD.
+  // cumulative frame starts (by frame number) + voiceover map + total duration, from STORYBOARD.
   const startByFrame = new Map();
+  const voiceoverByFrame = new Map();
   let acc = 0;
   for (const f of manifest.frames) {
-    if (f.number != null) startByFrame.set(f.number, acc);
+    if (f.number != null) {
+      startByFrame.set(f.number, acc);
+      if (f.voiceover) voiceoverByFrame.set(f.number, f.voiceover);
+    }
     acc += Number.isFinite(f.durationSeconds) ? f.durationSeconds : 0;
   }
   const total = r3(acc);
 
-  // absolute word stream: frame start + frame-relative word timing.
+  // absolute word stream: align ASR words to authoritative STORYBOARD voiceover
+  // when enabled (HTMLVIDEO_CAPTIONS_ALIGN_SCRIPT=1), then offset by frame start.
+  const alignOn = captionsAlignEnabled();
   const words = [];
   for (const v of meta.voices) {
     const base = startByFrame.get(v.frame);
     if (base == null || !Array.isArray(v.words)) continue;
-    for (const w of v.words) {
-      const text = String(w.text ?? "").trim();
-      if (!text || /^[.?!,;:—–-]+$/.test(text)) continue; // drop empties + bare punctuation
-      if (!isFinite(w.start) || !isFinite(w.end)) continue;
-      words.push({ text, start: r3(base + w.start), end: r3(base + w.end), frame: v.frame });
+    const scriptText = voiceoverByFrame.get(v.frame) ?? "";
+    const frameWords = alignOn && scriptText
+      ? alignWordsToScript(v.words, scriptText)
+      : v.words
+          .map((w) => ({ text: String(w.text ?? "").trim(), start: w.start, end: w.end }))
+          .filter((w) => w.text && !BARE_PUNCT_RE.test(w.text) && isFinite(w.start) && isFinite(w.end));
+    for (const w of frameWords) {
+      words.push({ text: w.text, start: r3(base + w.start), end: r3(base + w.end), frame: v.frame });
     }
   }
   words.sort((a, b) => a.start - b.start);

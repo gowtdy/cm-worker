@@ -897,9 +897,10 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
     }
   }
 
-  // --- P1-1 (6b0d1517 F7): empty_card_dead_window ----------------------------
-  // Catch cards that slide/fade onto screen completely empty while all child
-  // labels/rows remain hidden for >1.8s (e.g. 6b0d1517 F7 blank cards 2.45–5.05s).
+  // --- P1-1 (6b0d1517 F7) + P1-3 (6b0edeb0 F9): empty_card_dead_window & card_morph_empty_gap
+  // Catch cards/panels/CTAs that appear completely empty while all child labels/rows remain hidden:
+  //   - opening containers (tCard < 1.0s): > 1.8s dead window (`empty_card_dead_window`)
+  //   - mid-frame swap/morph containers (tCard >= 1.0s): > 0.25s empty gap (`card_morph_empty_gap`)
   {
     const bodyMarkup = tplHtml
       .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
@@ -916,27 +917,71 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
       if (qm && labelTimes.has(qm[1])) return labelTimes.get(qm[1]);
       return null;
     };
+    const normSelTok = (raw) =>
+      String(raw ?? "")
+        .trim()
+        .replace(/\[id\s*=\s*["']([^"']+)["']\]/gi, "#$1")
+        .replace(/\[class~?\s*=\s*["']([^"']+)["']\]/gi, ".$1");
+    // Resolve JS DOM variable bindings (getElementById / getElementsByClassName / querySelector*)
+    const varToSels = new Map();
+    for (const vm of allJs.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:Array\.from\s*\(\s*)?document\.getElementById\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+      varToSels.set(vm[1], [`#${vm[2].trim()}`]);
+    }
+    for (const vm of allJs.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:Array\.from\s*\(\s*|\[\s*\.\.\.)?document\.getElementsByClassName\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+      varToSels.set(vm[1], [`.${vm[2].trim()}`]);
+    }
+    for (const vm of allJs.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:Array\.from\s*\(\s*|\[\s*\.\.\.)?document\.querySelector(?:All)?\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+      varToSels.set(vm[1], vm[2].split(",").map(normSelTok).filter(Boolean));
+    }
+    const expandTargetExpr = (expr) => {
+      const s = String(expr ?? "").trim();
+      if (!s) return [];
+      const q = /^(['"`])([\s\S]+)\1$/.exec(s);
+      if (q) return q[2].split(",").map(normSelTok).filter(Boolean);
+      if (s.startsWith("[") && s.endsWith("]")) {
+        const inner = s.slice(1, -1);
+        const out = [];
+        for (const part of inner.split(",")) {
+          for (const tok of expandTargetExpr(part)) out.push(tok);
+        }
+        return out;
+      }
+      if (/^[A-Za-z_$][\w$]*$/.test(s) && varToSels.has(s)) {
+        return varToSels.get(s);
+      }
+      return [];
+    };
     const hiddenAtZeroSels = new Set();
-    for (const sm of allJs.matchAll(/\b(?:tl|timeline|gsap)\.set\s*\(\s*(["'])((?:(?!\1).)+)\1\s*,\s*\{([^{}]+)\}(?:\s*,\s*([^)]+))?\)/g)) {
-      const pos = sm[4] ? resolvePos(sm[4]) : 0;
+    const targetExprPat = `("[^"]+"|'[^']+'|\\[[^\\]]+\\]|[A-Za-z_$][\\w$]*)`;
+    const setCallRe = new RegExp(`\\b(?:tl|timeline|gsap)\\.set\\s*\\(\\s*${targetExprPat}\\s*,\\s*\\{([^{}]+)\\}(?:\\s*,\\s*([^)]+))?\\)`, "g");
+    for (const sm of allJs.matchAll(setCallRe)) {
+      const pos = sm[3] ? resolvePos(sm[3]) : 0;
       if (pos !== null && pos > 0.05) continue;
-      if (!/\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(sm[3])) continue;
-      for (const p of sm[2].split(",")) hiddenAtZeroSels.add(p.trim());
+      if (!/\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(sm[2])) continue;
+      for (const p of expandTargetExpr(sm[1])) hiddenAtZeroSels.add(p);
     }
     // Collect reveal times per selector (fromTo / from / to with autoAlpha/opacity -> 1)
     const revealTimes = [];
-    for (const rm of allJs.matchAll(/\b(?:tl|timeline)\.(fromTo|from|to)\s*\(\s*(["'])((?:(?!\2).)+)\2\s*,\s*\{([^{}]+)\}(?:\s*,\s*\{([^{}]+)\})?\s*,\s*([^)]+)\)/g)) {
+    const tweenCallRe = new RegExp(`\\b(?:tl|timeline)\\.(fromTo|from|to)\\s*\\(\\s*${targetExprPat}\\s*,\\s*\\{([^{}]+)\\}(?:\\s*,\\s*\\{([^{}]+)\\})?\\s*,\\s*([^)]+)\\)`, "g");
+    for (const rm of allJs.matchAll(tweenCallRe)) {
       const method = rm[1];
-      const sel = rm[3].trim();
-      const v1 = rm[4];
-      const v2 = rm[5] || "";
-      const pos = resolvePos(rm[6]);
+      const targets = expandTargetExpr(rm[2]);
+      if (!targets.length) continue;
+      const v1 = rm[3];
+      const v2 = rm[4] || "";
+      const pos = resolvePos(rm[5]);
       if (pos === null) continue;
+      // fromTo({ autoAlpha: 0 }, ...) without immediateRender: false also hides at t=0
+      if (method === "fromTo" && /\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(v1) && !/\bimmediateRender\s*:\s*false\b/.test(v2)) {
+        for (const t of targets) hiddenAtZeroSels.add(t);
+      }
       const isReveal =
         (method === "from" && /\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(v1)) ||
         (method === "fromTo" && /\b(?:autoAlpha|opacity)\s*:\s*1\b/.test(v2)) ||
         (method === "to" && /\b(?:autoAlpha|opacity)\s*:\s*1\b/.test(v1));
-      if (isReveal) revealTimes.push({ sel, pos });
+      if (isReveal) {
+        for (const sel of targets) revealTimes.push({ sel, pos });
+      }
     }
     const earliestRevealForToken = (tok) => {
       let best = Infinity;
@@ -954,7 +999,8 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
       }
       return false;
     };
-    // Scan card containers in <template>
+    // Scan card/panel/cta/summary/modal/surface containers in <template>
+    const CARD_CONTAINER_RE = /(?:^|[-_])(card|panel|cta|summary|modal|surface)(?:$|[-_])/i;
     const cardRe = /<(div|section|article)\b([^>]*)>/gi;
     for (const cm of bodyMarkup.matchAll(cardRe)) {
       const tag = cm[1].toLowerCase();
@@ -966,8 +1012,8 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
       if (id === "stage-card" || id === "root") continue;
       if (classes.some((c) => /^hf-stage|^bg$/.test(c))) continue;
       const isCard =
-        /(?:card|panel)/i.test(id) ||
-        classes.some((c) => /(?:^|[-_])(card|panel)(?:$|[-_])/i.test(c));
+        CARD_CONTAINER_RE.test(id) ||
+        classes.some((c) => CARD_CONTAINER_RE.test(c));
       if (!isCard) continue;
       // Extract card inner slice
       const start = cm.index + cm[0].length;
@@ -1034,9 +1080,13 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
         const t = earliestRevealForToken(ct);
         if (t < minChildReveal) minChildReveal = t;
       }
-      if (Number.isFinite(minChildReveal) && minChildReveal - tCard > 1.8) {
-        const label = id ? `#${id}` : `.${classes[0]}`;
-        fail(`card "${label}" arrives at ${tCard}s completely blank while all text children stay hidden until ${minChildReveal}s (${(minChildReveal - tCard).toFixed(2)}s dead window > 1.8s) — reveal at least the card header/pill within <=0.5s of card arrival (empty_card_dead_window)`);
+      if (!Number.isFinite(minChildReveal)) continue;
+      const gap = minChildReveal - tCard;
+      const label = id ? `#${id}` : `.${classes[0]}`;
+      if (gap > 1.8) {
+        fail(`card "${label}" arrives at ${tCard}s completely blank while all text children stay hidden until ${minChildReveal}s (${gap.toFixed(2)}s dead window > 1.8s) — reveal at least the card header/pill within <=0.5s of card arrival (empty_card_dead_window)`);
+      } else if (tCard >= 1.0 && gap > 0.25) {
+        fail(`mid-frame swapped container "${label}" arrives at ${tCard}s completely blank while all text children stay hidden until ${minChildReveal}s (${gap.toFixed(2)}s gap > 0.25s) — reveal the primary title/icon WITH the container (<=0.15s) (card_morph_empty_gap)`);
       }
     }
   }

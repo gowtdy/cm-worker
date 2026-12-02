@@ -56,10 +56,16 @@ STAGE_CARD_BOXES = {
     "left-rail-right-card": (0.34, 0.94, 0.14, 0.78),
     "center-scorecard": (0.20, 0.80, 0.38, 0.78),
 }
+STAGE_CARD_BOXES_PORTRAIT = {
+    "top-stepper-center-card": (0.06, 0.94, 0.175, 0.795),
+    "left-rail-right-card": (0.34, 0.94, 0.14, 0.78),
+    "center-scorecard": (0.06, 0.94, 0.38, 0.78),
+}
 STAGE_CARD_INSET = 0.02
-STAGE_CARD_BG_COLORS = ((255, 255, 255), (245, 245, 240))
 STAGE_CARD_DIST = 25.0
 STAGE_CARD_EMPTY_RATIO = 0.0025
+STAGE_CARD_CONTRAST_DIST = 75.0
+STAGE_CARD_CONTRAST_MIN_RATIO = 0.0015
 STAGE_CARD_COLLAPSE_BAND = 0.22
 STAGE_CARD_COLLAPSE_SHARE = 0.75
 STAGE_CARD_COLLAPSE_OPP_MAX = 0.01
@@ -155,8 +161,10 @@ def _detect_stage_card_y_bounds(img, bx0, bx1, default_y0, default_y1):
 
 
 def _probe_stage_card_interior(img, small_px, sw, sh, layout):
-    """Probe `#stage-card` interior for empty card or edge-collapsed content."""
-    box = STAGE_CARD_BOXES.get(layout)
+    """Probe `#stage-card` interior for empty card, ghost-border-only shell, or edge-collapsed content."""
+    W, H = img.size
+    boxes = STAGE_CARD_BOXES_PORTRAIT if H > W else STAGE_CARD_BOXES
+    box = boxes.get(layout)
     if not box:
         return [], None
     bx0, bx1, default_y0, default_y1 = box
@@ -170,24 +178,40 @@ def _probe_stage_card_interior(img, small_px, sw, sh, layout):
     if cw <= 4 or ch <= 4:
         return [], None
 
+    interior_colors = [small_px[x, y] for y in range(y0, y1) for x in range(x0, x1)]
+    card_dom = Counter(interior_colors).most_common(1)[0][0]
+
     active = []
+    high_contrast = 0
     for y in range(y0, y1):
         for x in range(x0, x1):
             c = small_px[x, y]
-            if all(rgb_dist(c, bg) > STAGE_CARD_DIST for bg in STAGE_CARD_BG_COLORS):
+            d = rgb_dist(c, card_dom)
+            if d > STAGE_CARD_DIST:
                 active.append((x - x0, y - y0))
+                if d > STAGE_CARD_CONTRAST_DIST:
+                    high_contrast += 1
 
     total = cw * ch
     active_ratio = len(active) / total
+    contrast_ratio = high_contrast / total
     findings = []
     meta = {
         "layout": layout,
+        "card_dominant_rgb": list(card_dom),
         "interior_active_pct": round(active_ratio * 100, 3),
+        "interior_contrast_pct": round(contrast_ratio * 100, 3),
     }
     if active_ratio < STAGE_CARD_EMPTY_RATIO:
         findings.append((
             "FAIL",
             f"empty #stage-card interior ({active_ratio * 100:.2f}% active pixels)",
+        ))
+        return findings, meta
+    if contrast_ratio < STAGE_CARD_CONTRAST_MIN_RATIO:
+        findings.append((
+            "FAIL",
+            f"#stage-card interior has ghost border only (no readable text/icon pixels; {contrast_ratio * 100:.3f}% high-contrast pixels)",
         ))
         return findings, meta
 
