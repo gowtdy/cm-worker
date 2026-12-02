@@ -738,13 +738,14 @@ export function recipeSnippet(md, maxBytes = 2048) {
   return `${head}${fenceOpen}${kept}${truncated ? tail : ""}${fenceClose}`;
 }
 
-function recipeSections(rules, animationDir, mode) {
+function recipeSections(rules, animationDir, mode, { sanitizeBounce = false } = {}) {
   if (mode === "off" || rules.length === 0) return "";
   const parts = rules.map((r) => {
     const path = join(animationDir, "rules", `${r}.md`);
     if (!existsSync(path)) return "";
     const text = readFileSync(path, "utf8");
-    const body = mode === "full" ? text.trim() : recipeSnippet(text);
+    let body = mode === "full" ? text.trim() : recipeSnippet(text);
+    if (body && sanitizeBounce) body = sanitizeBounceEase(body);
     return body ? `### ${r}\n\n${body}\n` : "";
   }).filter(Boolean);
   if (parts.length === 0) return "";
@@ -754,9 +755,17 @@ function recipeSections(rules, animationDir, mode) {
   return `\n## Rule recipes (${mode === "full" ? "full" : "snippets"})\n\n${lead}\n\n${parts.join("\n")}`;
 }
 
+function sanitizeBounceEase(text) {
+  return String(text ?? "")
+    .replace(/`(?:back|elastic|bounce)\.out\([^`]*\)`/gi, '"power3.out"')
+    .replace(/(["'])(?:back|elastic|bounce)\.out\([^"']*\)\1/gi, '"power3.out"')
+    .replace(/\b(?:back|elastic|bounce)\.out\([^)]*\)/gi, '"power3.out"');
+}
+
 // ---- deterministic conflict checks (P1-2) ----------------------------------
 
 const NEGATION_RE = /\b(?:no|never|without|not|avoid|avoiding|forbid\w*|instead of|don't|isn't|zero)\b/i;
+const BOUNCE_BAN_RE = /\b(?:no|never|without|avoid|avoiding|forbid\w*|zero)\b[^.\n;]{0,40}?\b(?:bounc(?:e|y|ing)|springs?|elastic|overshoot\w*)\b/i;
 const MOTION_BANS = [
   {
     key: "3d",
@@ -781,7 +790,20 @@ const MOTION_BANS = [
     used: /\bspin(?:s|ning)?\b|\btumbl\w*|\bscrew\w*/gi,
     ruling: "no spin/tumble — use a scale-pop or short rise for emphasis",
   },
+  {
+    key: "bounce",
+    banned: /\bbounc(?:e|y|ing|es)?\b|\bspring(?:s|y|ing)?\b|\belastic\b|\bovershoot(?:s|ing)?\b/i,
+    used: /\bback\.out\b|\belastic\.out\b|\bbounce\.out\b|\bspring-pop\b|\bbounc(?:e|y|ing)\b|\belastic\b/gi,
+    ruling: "no bounce/spring/elastic overshoot — replace every `back.out(...)`, `elastic.out(...)`, `bounce.out(...)`, or `spring-pop` ease with crisp non-overshooting deceleration (`power3.out` or `expo.out`)",
+  },
 ];
+
+function isBounceBanned(direction, frameMd) {
+  const neg = negativeListText(direction);
+  const bounceBan = MOTION_BANS.find((b) => b.key === "bounce");
+  if (neg && bounceBan && bounceBan.banned.test(neg)) return true;
+  return BOUNCE_BAN_RE.test(String(direction ?? "")) || BOUNCE_BAN_RE.test(String(frameMd ?? ""));
+}
 
 // "No rotation or skew on type" style bans are scoped to text, not to cards.
 const TYPE_ROTATION_BAN_RE = /\b(?:no|never|avoid|without)\b[^.\n;]{0,40}?\b(?:rotat\w*|3d|tilt\w*|skew\w*|perspective)\b[^.\n;]{0,40}?\b(?:on|of|for|to)\s+(?:the\s+|any\s+)?(?:type|text|typography|letters?|glyphs?|words?|headlines?|copy)\b/i;
@@ -838,7 +860,7 @@ const fmtS = (n) => `${Number(n.toFixed(3))}s`;
 // Static contradictions between the frame block, its selected blueprint, the
 // Blueprint assignment and the video-wide direction/negative list. Each entry
 // carries a ruling the worker applies verbatim instead of deliberating.
-export function detectConflicts({ block, sel, assigned, blueprintText = "", direction = "", frameMd = "" }) {
+export function detectConflicts({ block, sel, assigned, blueprintText = "", direction = "", frameMd = "", recipeText = "" }) {
   const out = [];
   // A mode word is never a blueprint id — no ruling may name `Adapt`/`Reproduce`.
   if (sel?.id && BARE_MODE_RE.test(sel.id)) sel = { ...sel, id: "", modeOnly: true };
@@ -911,15 +933,19 @@ export function detectConflicts({ block, sel, assigned, blueprintText = "", dire
       });
     }
   }
-  if (neg) {
+  const bounceBanned = isBounceBanned(direction, frameMd);
+  if (neg || bounceBanned) {
     for (const ban of MOTION_BANS) {
-      if (!ban.banned.test(neg)) continue;
+      const activeBan = ban.key === "bounce" ? bounceBanned : Boolean(neg && ban.banned.test(neg));
+      if (!activeBan) continue;
       const fromBlock = positiveMentions(block, ban.used);
       const fromBp = positiveMentions(blueprintText, ban.usedInBlueprint ?? ban.used);
-      if (!fromBlock.length && !fromBp.length) continue;
+      const fromRecipe = ban.key === "bounce" && recipeText ? positiveMentions(recipeText, ban.used) : [];
+      if (!fromBlock.length && !fromBp.length && !fromRecipe.length) continue;
       const where = [
         fromBlock.length ? `block: "…${fromBlock[0]}…"` : "",
         fromBp.length ? `blueprint \`${sel?.id ?? "?"}\`: "…${fromBp[0]}…"` : "",
+        fromRecipe.length ? `recipe: "…${fromRecipe[0]}…"` : "",
       ].filter(Boolean).join("; ");
       out.push({
         kind: `negative-list-${ban.key}`,
@@ -1017,18 +1043,23 @@ export function buildDispatchDocs({ projectDir, frames, outDir, animationDir, ca
         `frame-packets: ${frame.frameId}: selected blueprint "${sel.id}" ≠ Blueprint assignment "${assigned.id}"`,
       );
     }
+    const { rules, inferred } = frameRules(frame.block, ruleIds, { blueprintText });
+    const bounceBanned = isBounceBanned(direction, frameMd);
+    const recipesRaw = recipeSections(rules, animationDir, inlineRecipes, { sanitizeBounce: false });
     const conflicts = detectConflicts({
       block: frame.block, sel, assigned, blueprintText: "", direction, frameMd,
+      recipeText: recipesRaw,
     });
     for (const c of conflicts) console.warn(`frame-packets: ${frame.frameId}: conflict ${c.kind}: ${c.detail}`);
-    const { rules, inferred } = frameRules(frame.block, ruleIds, { blueprintText });
     const ruleIndex = rules.length
       ? rules.map((r) => `- \`${r}\` → ${join(animationDir, "rules", `${r}.md`)}${inferred.includes(r) ? " (inferred from the block's motion phrases)" : ""}`).join("\n")
       : "- (no motion rules cited)";
     const indexHeading = inlineRecipes === "off"
       ? "## Rule index (open a recipe file only while authoring its phase)"
       : `## Rule index (recipes ${inlineRecipes === "full" ? "inlined in full" : "summarized"} below — open a file only if a detail is missing)`;
-    const recipes = recipeSections(rules, animationDir, inlineRecipes);
+    const recipes = bounceBanned
+      ? recipeSections(rules, animationDir, inlineRecipes, { sanitizeBounce: true })
+      : recipesRaw;
     // P0-2: shared cross-frame prefix FIRST (Project inputs → Role card →
     // frame.md excerpt → video-wide Design contract) so concurrent workers hit
     // prompt prefix cache; frame-specific sections follow `# Dispatch: <id>`.
@@ -1094,7 +1125,7 @@ function parseSlotStates(raw) {
     const clean = tok.trim();
     const [statusRaw, colorRaw] = clean.split(":").map((s) => s.trim());
     const st = (statusRaw || "dim").toLowerCase();
-    const status = st === "done" || st === "active" ? st : "dim";
+    const status = st === "done" || st === "active" || st === "warn" ? st : "dim";
     return { status, color: colorRaw ? colorRaw.toLowerCase() : "" };
   });
 }
@@ -1137,38 +1168,73 @@ export function parseSharedStageSpec(text) {
   return { layout: baseLayout, title, slots, frames };
 }
 
+function relativeLuminance(color) {
+  const m = /^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$/.exec(String(color ?? "").trim());
+  if (!m) return null;
+  let hex = m[1];
+  if (hex.length === 3) hex = hex.split("").map((ch) => ch + ch).join("");
+  const toLin = (v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  const r = toLin(parseInt(hex.slice(0, 2), 16));
+  const g = toLin(parseInt(hex.slice(2, 4), 16));
+  const b = toLin(parseInt(hex.slice(4, 6), 16));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
 export function parseFrameStageTokens(frameMd) {
-  const defaults = {
-    colors: {
-      cream: "#F5F5F0",
-      canvas: "#F5F5F0",
-      ink: "#1A1A1A",
-      outline: "#1E1E1E",
-      white: "#FFFFFF",
-      sky: "#8BB4F7",
-      coral: "#E85D4E",
-      mint: "#A8E6CF",
-      yellow: "#F6D365",
-      lavender: "#C9B6F2",
-      peach: "#F7B79C",
-      lime: "#C8E870",
-    },
+  const defaultColors = {
+    cream: "#F5F5F0",
+    canvas: "#F5F5F0",
+    ink: "#1A1A1A",
+    outline: "#1E1E1E",
+    white: "#FFFFFF",
+    sky: "#8BB4F7",
+    coral: "#E85D4E",
+    mint: "#A8E6CF",
+    yellow: "#F6D365",
+    lavender: "#C9B6F2",
+    peach: "#F7B79C",
+    lime: "#C8E870",
+  };
+  const tokens = {
+    colors: { ...defaultColors },
     bodyFont: "Space Grotesk",
     displayFont: "Bodoni Moda",
+    styleMode: "neobrutal",
+    bordersRaw: "",
+    shadowsRaw: "",
   };
-  if (!frameMd) return defaults;
+  if (!frameMd) return tokens;
   const fm = frameMdFrontmatter(frameMd);
   const colorBlock = frontmatterBlock(fm, "colors");
+  const parsedColors = {};
   for (const m of colorBlock.matchAll(/^\s+([\w-]+)\s*:\s*["']?(#[0-9A-Fa-f]{3,8}|rgba?\([^)]+\))["']?/gm)) {
-    defaults.colors[m[1].toLowerCase()] = m[2];
+    parsedColors[m[1].toLowerCase()] = m[2];
+  }
+  const hasDeclaredColors = Object.keys(parsedColors).length > 0;
+  if (hasDeclaredColors) {
+    // Keep ONLY frame.md's declared colors — never leak capsule candy tokens into non-candy presets.
+    tokens.colors = parsedColors;
+  }
+  const bordersRaw = frontmatterBlock(fm, "borders");
+  const shadowsRaw = frontmatterBlock(fm, "shadows");
+  tokens.bordersRaw = bordersRaw;
+  tokens.shadowsRaw = shadowsRaw;
+  const hasThickBorder = /\b[2-9]\s*px\s+solid\b/i.test(bordersRaw);
+  const hasHardShadow = /\b[2-9]\d*\s*px\s+[2-9]\d*\s*px\s+0\b/i.test(shadowsRaw);
+  const hasOutlineColor = Boolean(parsedColors.outline);
+  if (hasDeclaredColors && !hasOutlineColor && !hasThickBorder && !hasHardShadow) {
+    tokens.styleMode = "hairline";
   }
   const typeBlock = frontmatterBlock(fm, "typography");
   const bodyFam = /^\s+body\s*:[^\n]*fontFamily\s*:\s*["']([^"']+)["']/m.exec(typeBlock)?.[1]
     ?? /fontFamily\s*:\s*["']([^"']+)["']/.exec(typeBlock)?.[1];
   const dispFam = /^\s+(?:display|headline)\s*:[^\n]*fontFamily\s*:\s*["']([^"']+)["']/m.exec(typeBlock)?.[1];
-  if (bodyFam) defaults.bodyFont = bodyFam;
-  if (dispFam) defaults.displayFont = dispFam;
-  return defaults;
+  if (bodyFam) tokens.bodyFont = bodyFam;
+  if (dispFam) tokens.displayFont = dispFam;
+  return tokens;
 }
 
 const HF_MICRO_RUNTIME = `/* hf-runtime-start */
@@ -1216,31 +1282,54 @@ export function centerScorecardColumns(slotCount) {
   return n <= 3 ? n : 2;
 }
 
-function buildSharedStageMarkupAndCss(stageSpec, entry, tokens, dur) {
+function buildSharedStageMarkupAndCss(stageSpec, entry, tokens, dur, { isPortrait = false } = {}) {
   if (!stageSpec || !entry || !entry.layout || entry.layout === "none" || !stageSpec.slots.length) {
     return null;
   }
-  const c = tokens.colors;
-  const ground = c.cream || c.canvas || "#F5F5F0";
-  const shadow = c.shadow || c.outline;
-  const resolveAccent = (name, fallback) => (name && c[name]) || fallback || c.sky || "#8BB4F7";
+  const effectiveLayout = isPortrait && entry.layout === "left-rail-right-card"
+    ? "top-stepper-center-card"
+    : entry.layout;
+  const c = tokens.colors || {};
+  const isHairline = tokens.styleMode === "hairline";
+  const ink = c.ink || c["ink-black"] || c["text-dark"] || c["text-primary"] || c.text || c.black || "#141413";
+  const ground = c.cream || c.canvas || c.paper || c.bg || c["bg-primary"] || "#F5F5F0";
+  const lightSurface = c.cream || c.white || ground;
+  const lockupBg = isHairline ? (c.tile || c.cream || c.paper || ground) : (c.white || c.cream || "#FFFFFF");
+  const cardBg = isHairline ? (c.cream || c.white || ground) : (c.white || c.cream || "#FFFFFF");
+  const dimSlotBg = isHairline ? (c.cream || c.tile || ground) : (c.white || c.cream || "#FFFFFF");
+  const outline = c.outline || ink;
+  const shadow = c.shadow || outline;
+  const lockupBorder = isHairline ? "1px solid rgba(20, 20, 19, 0.14)" : `3px solid ${outline}`;
+  const cardBorder = isHairline ? "1px solid rgba(20, 20, 19, 0.14)" : `3px solid ${outline}`;
+  const slotBorder = isHairline ? "1px solid rgba(20, 20, 19, 0.16)" : `2px solid ${outline}`;
+  const dotBorder = isHairline ? "1.5px solid rgba(20, 20, 19, 0.45)" : `2px solid ${outline}`;
+  const editorialShadow = "0 1px 3px rgba(20, 20, 19, 0.08), 0 6px 20px rgba(20, 20, 19, 0.05)";
+  const lockupShadow = isHairline ? editorialShadow : `6px 6px 0 ${shadow}`;
+  const topLockupShadow = isHairline ? editorialShadow : `5px 5px 0 ${shadow}`;
+  const cardShadow = isHairline ? editorialShadow : `8px 8px 0 ${shadow}`;
+  const activeShadow = isHairline ? "0 1px 2px rgba(20, 20, 19, 0.10)" : `3px 3px 0 ${shadow}`;
+  const resolveAccent = (name, fallback) =>
+    (name && c[name]) || fallback || c.coral || c.sky || c["fire-orange"] || c.accent || c.primary || "#8BB4F7";
   // Pre-render BOTH `.hf-stage-dot` and `.hf-stage-check` in every slot and
-  // toggle visibility via `[data-state="done"]` CSS; drive slot fill via
-  // `data-accent` CSS rules (no inline `style="background:..."`) so workers can
-  // animate or switch states without fighting inline styles (6b07a9c1 F5, 6b07fd3a F7).
+  // toggle visibility via `[data-state="done"]` / `[data-state="warn"]` CSS; drive
+  // slot fill via `data-accent` CSS rules (no inline `style="background:..."`) so
+  // workers can animate or switch states without fighting inline styles.
   const accentKeys = Object.keys(c).filter(
     (k) => typeof c[k] === "string" && c[k].trim() && !["shadow", "cream", "canvas", "ink", "outline"].includes(k),
   );
   const accentCss = accentKeys
-    .map((k) => `.hf-stage-slot[data-accent="${k}"]:not([data-state="dim"]) { background: ${c[k]}; }`)
+    .map((k) => {
+      const lum = relativeLuminance(c[k]);
+      if (lum !== null && lum < 0.18) {
+        return `.hf-stage-slot[data-accent="${k}"]:not([data-state="dim"]) { background: ${c[k]}; color: ${lightSurface}; }\n.hf-stage-slot[data-accent="${k}"]:not([data-state="dim"]) svg path { stroke: ${lightSurface}; }`;
+      }
+      return `.hf-stage-slot[data-accent="${k}"]:not([data-state="dim"]) { background: ${c[k]}; }`;
+    })
     .join("\n");
   // Per-slot column accent inheritance across frames (6b082a5b F3): if a slot
   // starts `dim` with no explicit `:color` on this frame, inherit the first
   // valid `:color` declared for that same slot index on any sibling frame
   // (falling back to a stage-wide single accent only when the column has none).
-  // CSS applies `[data-accent="..."]:not([data-state="dim"])`, so `dim` slots
-  // stay white/faded until switched to `active`/`done`, while preserving
-  // per-slot multi-color specs like `[done:coral, done:sky, done:lime]`.
   const allStageFrames = stageSpec.frames instanceof Map ? [...stageSpec.frames.values()] : [];
   const stageWideColors = new Set();
   for (const fe of allStageFrames) {
@@ -1265,57 +1354,71 @@ function buildSharedStageMarkupAndCss(stageSpec, entry, tokens, dur) {
     const accentAttr = accentName ? ` data-accent="${escapeHtml(accentName)}"` : "";
     const icons =
       `<span class="hf-stage-dot" data-skeleton="stage"></span>` +
-      `<svg class="hf-stage-check" data-skeleton="stage" viewBox="0 0 16 16" aria-hidden="true"><path data-skeleton="stage" d="M3 8.5L6.5 12L13 4.5" fill="none" stroke="${c.ink}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>` +
-      `<svg class="hf-stage-warn" data-skeleton="stage" viewBox="0 0 16 16" aria-hidden="true"><path data-skeleton="stage" d="M4.2 4.2L11.8 11.8M11.8 4.2L4.2 11.8" fill="none" stroke="${c.ink}" stroke-width="2.4" stroke-linecap="round"/></svg>`;
+      `<svg class="hf-stage-check" data-skeleton="stage" viewBox="0 0 16 16" aria-hidden="true"><path data-skeleton="stage" d="M3 8.5L6.5 12L13 4.5" fill="none" stroke="${ink}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>` +
+      `<svg class="hf-stage-warn" data-skeleton="stage" viewBox="0 0 16 16" aria-hidden="true"><path data-skeleton="stage" d="M4.2 4.2L11.8 11.8M11.8 4.2L4.2 11.8" fill="none" stroke="${ink}" stroke-width="2.4" stroke-linecap="round"/></svg>`;
     return `      <div class="hf-stage-slot" data-skeleton="stage" data-slot-index="${idx + 1}" data-state="${st.status}"${accentAttr}>${icons}<span class="hf-stage-label" data-skeleton="stage">${escapeHtml(label)}</span></div>`;
   }).join("\n");
-  // The title is the lockup's only title node, so it can never collide inside
-  // its own frame — but pixel-locked sibling frames make it overlap itself
-  // during every crossfade (6b0795df: t=26.6s F4→F5, t=41.5s F7→F8), which
-  // `hyperframes check` mis-attributes to the first frame carrying the class.
   const titleHtml = stageSpec.title
     ? `    <div class="hf-stage-title" data-skeleton="stage" data-layout-allow-overlap="true">${escapeHtml(stageSpec.title)}</div>\n`
     : "";
   let layoutCss = "";
-  if (entry.layout === "left-rail-right-card") {
+  const titleFontSize = isPortrait ? "2.0cqw" : "1.05cqw";
+  const slotFontSize = isPortrait ? "2.15cqw" : "1.12cqw";
+  const slotPad = isPortrait ? "0.9cqh 1.6cqw" : "0.7cqh 0.95cqw";
+  const slotGap = isPortrait ? "1.1cqw" : "0.65cqw";
+  const slotRadius = isPortrait ? "1.1cqw" : "0.6cqw";
+  const iconSize = isPortrait ? "2.2cqw" : "1.1cqw";
+  const dotSize = isPortrait ? "1.2cqw" : "0.65cqw";
+  if (effectiveLayout === "left-rail-right-card") {
     layoutCss = `
-.hf-stage-lockup { position: absolute; left: 5cqw; top: 15cqh; width: 25cqw; display: flex; flex-direction: column; gap: 1.4cqh; padding: 2.2cqh 1.6cqw; background: ${c.white}; border: 3px solid ${c.outline}; border-radius: 1cqw; box-shadow: 6px 6px 0 ${shadow}; box-sizing: border-box; z-index: 2; }
+.hf-stage-lockup { position: absolute; left: 5cqw; top: 15cqh; width: 25cqw; display: flex; flex-direction: column; gap: 1.4cqh; padding: 2.2cqh 1.6cqw; background: ${lockupBg}; border: ${lockupBorder}; border-radius: 1cqw; box-shadow: ${lockupShadow}; box-sizing: border-box; z-index: 2; }
 .hf-stage-slots { display: flex; flex-direction: column; gap: 1.1cqh; }
-#stage-card { position: absolute; left: 34cqw; top: 14cqh; width: 60cqw; min-height: 48cqh; max-height: 64cqh; padding: 3cqh 2.8cqw; background: ${c.white}; border: 3px solid ${c.outline}; border-radius: 1.1cqw; box-shadow: 8px 8px 0 ${shadow}; display: flex; flex-direction: column; justify-content: center; gap: 2cqh; box-sizing: border-box; overflow: hidden; z-index: 2; }`;
-  } else if (entry.layout === "top-stepper-center-card") {
-    layoutCss = `
-.hf-stage-lockup { position: absolute; left: 10cqw; top: 5cqh; width: 80cqw; display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 1.4cqw; padding: 1.2cqh 1.8cqw; background: ${c.white}; border: 3px solid ${c.outline}; border-radius: 0.9cqw; box-shadow: 5px 5px 0 ${shadow}; box-sizing: border-box; z-index: 2; }
+#stage-card { position: absolute; left: 34cqw; top: 14cqh; width: 60cqw; min-height: 48cqh; max-height: 64cqh; padding: 3cqh 2.8cqw; background: ${cardBg}; border: ${cardBorder}; border-radius: 1.1cqw; box-shadow: ${cardShadow}; display: flex; flex-direction: column; justify-content: center; gap: 2cqh; box-sizing: border-box; overflow: hidden; z-index: 2; }`;
+  } else if (effectiveLayout === "top-stepper-center-card") {
+    if (isPortrait) {
+      layoutCss = `
+.hf-stage-lockup { position: absolute; left: 6cqw; top: 4.5cqh; width: 88cqw; display: flex; flex-direction: column; align-items: stretch; gap: 1cqh; padding: 1.4cqh 2.8cqw; background: ${lockupBg}; border: ${lockupBorder}; border-radius: 1.4cqw; box-shadow: ${topLockupShadow}; box-sizing: border-box; z-index: 2; }
+.hf-stage-slots { display: flex; flex-direction: row; flex: 1; justify-content: space-between; gap: 1.4cqw; min-width: 0; }
+.hf-stage-slot { flex: 1; }
+#stage-card { position: absolute; left: 6cqw; top: 17.5cqh; width: 88cqw; min-height: 50cqh; max-height: 62cqh; padding: 3.2cqh 4.2cqw; background: ${cardBg}; border: ${cardBorder}; border-radius: 1.6cqw; box-shadow: ${cardShadow}; display: flex; flex-direction: column; justify-content: center; gap: 2cqh; box-sizing: border-box; overflow: hidden; z-index: 2; }`;
+    } else {
+      layoutCss = `
+.hf-stage-lockup { position: absolute; left: 10cqw; top: 5cqh; width: 80cqw; display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 1.4cqw; padding: 1.2cqh 1.8cqw; background: ${lockupBg}; border: ${lockupBorder}; border-radius: 0.9cqw; box-shadow: ${topLockupShadow}; box-sizing: border-box; z-index: 2; }
 .hf-stage-slots { display: flex; flex-direction: row; flex: 1; justify-content: flex-end; gap: 1cqw; min-width: 0; }
-#stage-card { position: absolute; left: 18cqw; top: 19cqh; width: 64cqw; min-height: 46cqh; max-height: 59cqh; padding: 3cqh 3cqw; background: ${c.white}; border: 3px solid ${c.outline}; border-radius: 1.1cqw; box-shadow: 8px 8px 0 ${shadow}; display: flex; flex-direction: column; justify-content: center; gap: 2cqh; box-sizing: border-box; overflow: hidden; z-index: 2; }`;
-  } else if (entry.layout === "center-scorecard") {
-    // ≥4 slots in one row leave ~250px per cell; 30–37 char labels (6b0795df
-    // F2) then collide. Wrap to a 2-column grid (~520px per cell) and lift the
-    // lockup to 8cqh so up to 8 slots (4 rows) still clear #stage-card at 38cqh.
+#stage-card { position: absolute; left: 18cqw; top: 19cqh; width: 64cqw; min-height: 46cqh; max-height: 59cqh; padding: 3cqh 3cqw; background: ${cardBg}; border: ${cardBorder}; border-radius: 1.1cqw; box-shadow: ${cardShadow}; display: flex; flex-direction: column; justify-content: center; gap: 2cqh; box-sizing: border-box; overflow: hidden; z-index: 2; }`;
+    }
+  } else if (effectiveLayout === "center-scorecard") {
+    const scLeft = isPortrait ? "6cqw" : "20cqw";
+    const scWidth = isPortrait ? "88cqw" : "60cqw";
     layoutCss = `
-.hf-stage-lockup { position: absolute; left: 20cqw; top: 8cqh; width: 60cqw; display: flex; flex-direction: column; gap: 1.2cqh; padding: 2cqh 2.4cqw; background: ${c.white}; border: 3px solid ${c.outline}; border-radius: 1cqw; box-shadow: 6px 6px 0 ${shadow}; box-sizing: border-box; z-index: 2; }
+.hf-stage-lockup { position: absolute; left: ${scLeft}; top: 8cqh; width: ${scWidth}; display: flex; flex-direction: column; gap: 1.2cqh; padding: 2cqh 2.4cqw; background: ${lockupBg}; border: ${lockupBorder}; border-radius: ${isPortrait ? "1.4cqw" : "1cqw"}; box-shadow: ${lockupShadow}; box-sizing: border-box; z-index: 2; }
 .hf-stage-slots { display: grid; grid-template-columns: repeat(${centerScorecardColumns(stageSpec.slots.length)}, minmax(0, 1fr)); gap: 1cqh 1cqw; }
-#stage-card { position: absolute; left: 20cqw; top: 38cqh; width: 60cqw; min-height: 28cqh; max-height: 40cqh; padding: 2.6cqh 2.8cqw; background: ${c.white}; border: 3px solid ${c.outline}; border-radius: 1.1cqw; box-shadow: 8px 8px 0 ${shadow}; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 1.6cqh; box-sizing: border-box; overflow: hidden; z-index: 2; }`;
+#stage-card { position: absolute; left: ${scLeft}; top: 38cqh; width: ${scWidth}; min-height: 28cqh; max-height: 40cqh; padding: 2.6cqh 2.8cqw; background: ${cardBg}; border: ${cardBorder}; border-radius: ${isPortrait ? "1.6cqw" : "1.1cqw"}; box-shadow: ${cardShadow}; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 1.6cqh; box-sizing: border-box; overflow: hidden; z-index: 2; }`;
   } else {
     return null;
   }
-  const css = `#root { position: relative; width: 100cqw; height: 100cqh; overflow: hidden; font-family: "${tokens.bodyFont}", sans-serif; color: ${c.ink}; }
+  const activeFallback = resolveAccent("", c.sky || c.coral);
+  const doneFallback = resolveAccent("", c.mint || c.coral);
+  const warnFallback = resolveAccent("coral", "#E85D4E");
+  const css = `#root { position: relative; width: 100cqw; height: 100cqh; overflow: hidden; font-family: "${tokens.bodyFont}", sans-serif; color: ${ink}; }
 .bg { position: absolute; inset: 0; background: ${ground}; }
-.hf-stage-title { font-size: 1.05cqw; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: ${c.ink}; white-space: nowrap; }
-.hf-stage-slot { display: flex; align-items: center; gap: 0.65cqw; padding: 0.7cqh 0.95cqw; border: 2px solid ${c.outline}; border-radius: 0.6cqw; font-size: 1.12cqw; font-weight: 700; line-height: 1.2; color: ${c.ink}; box-sizing: border-box; min-width: 0; }
-.hf-stage-slot[data-state="dim"] { background: ${c.white}; opacity: 0.46; }
-.hf-stage-slot[data-state="active"] { background: ${resolveAccent("", c.sky)}; box-shadow: 3px 3px 0 ${shadow}; opacity: 1; }
-.hf-stage-slot[data-state="done"] { background: ${resolveAccent("", c.mint)}; opacity: 0.92; }
+.hf-stage-title { font-size: ${titleFontSize}; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: ${ink}; white-space: nowrap; }
+.hf-stage-slot { display: flex; align-items: center; gap: ${slotGap}; padding: ${slotPad}; border: ${slotBorder}; border-radius: ${slotRadius}; font-size: ${slotFontSize}; font-weight: 700; line-height: 1.2; color: ${ink}; box-sizing: border-box; min-width: 0; }
+.hf-stage-slot[data-state="dim"] { background: ${dimSlotBg}; opacity: 0.46; }
+.hf-stage-slot[data-state="active"] { background: ${activeFallback}; box-shadow: ${activeShadow}; opacity: 1; }
+.hf-stage-slot[data-state="done"] { background: ${doneFallback}; opacity: 0.92; }
+.hf-stage-slot[data-state="warn"] { background: ${warnFallback}; opacity: 0.95; }
 ${accentCss}
-.hf-stage-check, .hf-stage-warn { width: 1.1cqw; height: 1.1cqw; flex-shrink: 0; display: none; }
-.hf-stage-dot { width: 0.65cqw; height: 0.65cqw; border-radius: 50%; border: 2px solid ${c.outline}; flex-shrink: 0; }
+.hf-stage-check, .hf-stage-warn { width: ${iconSize}; height: ${iconSize}; flex-shrink: 0; display: none; }
+.hf-stage-dot { width: ${dotSize}; height: ${dotSize}; border-radius: 50%; border: ${dotBorder}; flex-shrink: 0; }
 .hf-stage-slot[data-state="done"] .hf-stage-check { display: block; }
-.hf-stage-slot[data-state="done"][data-accent="coral"] .hf-stage-check { display: none; }
-.hf-stage-slot[data-state="done"][data-accent="coral"] .hf-stage-warn { display: block; }
 .hf-stage-slot[data-state="done"] .hf-stage-dot { display: none; }
+.hf-stage-slot[data-state="warn"] .hf-stage-warn { display: block; }
+.hf-stage-slot[data-state="warn"] .hf-stage-dot { display: none; }
 .hf-stage-label { overflow: hidden; text-overflow: ellipsis; }${layoutCss}
 /* Add this frame's hero styles for children inside #stage-card below: */`;
-  const dom = `  <!-- Shared stage lockup (${entry.layout}): pixel-locked across sibling frames — KEEP intact, do not animate lockup scale/position or rewrite slot DOM (both .hf-stage-dot and .hf-stage-check are pre-built). -->
-  <div class="clip hf-stage-lockup" data-skeleton="stage" data-stage-layout="${entry.layout}" data-start="0" data-duration="${dur}" data-track-index="1">
+  const dom = `  <!-- Shared stage lockup (${effectiveLayout}): pixel-locked across sibling frames — KEEP intact, do not animate lockup scale/position or rewrite slot DOM (both .hf-stage-dot and .hf-stage-check are pre-built). -->
+  <div class="clip hf-stage-lockup" data-skeleton="stage" data-stage-layout="${effectiveLayout}" data-start="0" data-duration="${dur}" data-track-index="1">
 ${titleHtml}    <div class="hf-stage-slots" data-skeleton="stage">
 ${slotHtml}
     </div>
@@ -1331,7 +1434,7 @@ ${slotHtml}
 // ground clip (tagged data-skeleton so frame-selfcheck still sees the file as
 // unfilled), optional shared-stage scaffold, __hf micro-helpers, per-Scene
 // placeholder comments and Scene labels on the registered timeline.
-function richSkeleton(frame, dims, dur, { stageSpec = null, stageEntry = null, tokens = null } = {}) {
+function richSkeleton(frame, dims, dur, { stageSpec = null, stageEntry = null, tokens = null, isPortrait = false } = {}) {
   const scenes = [...String(frame.block).matchAll(SCENE_WINDOW_RE)].map((m, i) => {
     const lineEnd = frame.block.indexOf("\n", m.index);
     const line = frame.block.slice(m.index, lineEnd === -1 ? undefined : lineEnd);
@@ -1350,7 +1453,7 @@ function richSkeleton(frame, dims, dur, { stageSpec = null, stageEntry = null, t
   const sceneComments = scenes.map((s) => `  <!-- ${s.head}: ${s.desc}${s.desc.length >= 100 ? "…" : ""} -->`).join("\n");
   const labels = scenes.map((s) => `tl.addLabel("scene${s.n}", ${s.a});`).join("\n");
   const sceneTodos = scenes.map((s) => `// ${s.head} — tweens at "scene${s.n}" (${s.a}s) … ${s.b}s`).join("\n");
-  const shared = buildSharedStageMarkupAndCss(stageSpec, stageEntry, tokens ?? parseFrameStageTokens(""), dur);
+  const shared = buildSharedStageMarkupAndCss(stageSpec, stageEntry, tokens ?? parseFrameStageTokens(""), dur, { isPortrait });
   const styleBody = shared
     ? `\n${shared.css}\n`
     : "/* fill: frame styles — .bg is the full-bleed ground (position:absolute; inset:0) */";
@@ -1377,6 +1480,7 @@ export function buildSkeletons({ projectDir, frames, canvas, rich = envSwitch("H
   mkdirSync(framesDir, { recursive: true });
   const dims = canvas && canvas.width && canvas.height
     ? ` data-width="${canvas.width}" data-height="${canvas.height}"` : "";
+  const isPortrait = Boolean(canvas && Number(canvas.height) > Number(canvas.width));
   const designMdPath = join(projectDir, ".hyperframes", "visual", "_design.md");
   const designMd = existsSync(designMdPath) ? readFileSync(designMdPath, "utf8") : "";
   const sbPath = join(projectDir, "STORYBOARD.md");
@@ -1401,7 +1505,7 @@ export function buildSkeletons({ projectDir, frames, canvas, rich = envSwitch("H
     const dur = durMatch[1];
     const fn = frameNumber(frame.heading);
     const stageEntry = stageSpec && fn != null ? stageSpec.frames.get(fn) ?? null : null;
-    const skeleton = rich ? richSkeleton(frame, dims, dur, { stageSpec, stageEntry, tokens }) : `<!-- skeleton-v1: fill style/body/script per .hyperframes/frame-packets/${frame.frameId}.dispatch.md — last write wins -->
+    const skeleton = rich ? richSkeleton(frame, dims, dur, { stageSpec, stageEntry, tokens, isPortrait }) : `<!-- skeleton-v1: fill style/body/script per .hyperframes/frame-packets/${frame.frameId}.dispatch.md — last write wins -->
 <template>
 <div id="root" data-composition-id="${frame.frameId}"${dims} data-duration="${dur}"></div>
 <style>/* fill: frame styles */</style>

@@ -39,25 +39,27 @@ tl.to(
   TRIGGER,
 );
 
-// Incoming: pops in with overshoot, starting OVERLAP before the exit finishes
+// Incoming: pops in with its primary icon/label ALREADY visible inside it
+// (never hide all inner content at opacity: 0 waiting for the container to settle)
 tl.to(
   "#incoming",
   { scale: 1.0, opacity: 1, duration: ENTER_DUR, ease: `back.out(${BOUNCE_FACTOR})` },
   TRIGGER + EXIT_DUR - OVERLAP,
 );
 
-// Inner content reveals AFTER the incoming settles
+// Optional secondary subline reveals WITH or <= 0.10s after the incoming starts
+// (never leave an empty bordered card parked mid-frame)
 tl.fromTo(
   "#sub",
   { opacity: 0, y: SUB_REVEAL_Y_PX },
   { opacity: 1, y: 0, duration: SUB_REVEAL_DUR, ease: "power3.out" },
-  TRIGGER + EXIT_DUR + SUB_REVEAL_DELAY,
+  TRIGGER + EXIT_DUR - OVERLAP + SUB_REVEAL_DELAY,
 );
 ```
 
 ## Variations
 
-- **Delayed inner content reveal** — the classic pattern above: morph the container, then reveal inner text once it settles; the 0.2–0.4 s gap lets the eye land on the new shape before reading.
+- **Synchronized headline + subtle subline stagger** — primary icon/headline rides inside `#incoming` at full opacity from the moment `#incoming` appears; an optional secondary subline (`#sub`) may trail by `0–0.10s` (`SUB_REVEAL_DELAY <= 0.10s`), never leaving the incoming card blank.
 - **Triple swap (3-state cycle)** — chain A→B→C with triggers `TRIGGER_AB` / `TRIGGER_BC`; each transition is its own tween pair, the previous incoming becoming the next outgoing. State-evolution narratives (early → mid → final labels).
 - **Color-shift transition (no scale)** — for a flat morph between same-shape states, drop the scale and keep opacity + a brief background hue tween; less dramatic, more product-UI tone.
 
@@ -70,18 +72,18 @@ tl.fromTo(
 | ENTER_DUR        | 0.45–0.7 s                            | longer than `EXIT_DUR` so the overshoot can settle                                                     |
 | OVERLAP          | 0.1–0.2 s                             | >0.3 s both are clearly visible together (no morph); <0.05 s leaves a visible empty gap                |
 | EXIT_SCALE       | 0.6–0.8                               | smaller exits feel dramatic but risk reading as "vanish" instead of "morph"                            |
-| BOUNCE_FACTOR    | 1.4 soft · 1.8 firm · 2.2 cartoony    |                                                                                                        |
-| SUB_REVEAL_DELAY | 0.2–0.4 s                             | reveals during the morph compete with the swap for attention                                           |
+| BOUNCE_FACTOR    | 1.4 soft · 1.8 firm · 2.2 cartoony    | when the design contract bans bounce/springs, substitute `power3.out`                                  |
+| SUB_REVEAL_DELAY | 0.0–0.10 s                            | keep `<= 0.10s` so the incoming card never renders as an empty shell during the swap                   |
 | BRAND_REVEAL_AT  | < TRIGGER                             | context (brand, eyebrow) sets the stage early; revealed AT the swap it competes with the headline beat |
 
 ## Critical Constraints
 
 - **Incoming z-index ABOVE outgoing** — otherwise the outgoing's fade-tail (opacity 0.3–0.5) bleeds through and double-exposes the frame.
 - **Both elements share `transform-origin: 50% 50%`** — different origins make the morph read as one thing teleporting elsewhere.
-- **Bouncy ease ONLY on the incoming** — outgoing `power2.in`, incoming `back.out`; reversed, the swap feels mechanical.
+- **Bouncy ease ONLY on the incoming** (unless bounce/springs are banned by the design contract, in which case use `power3.out` on incoming) — outgoing `power2.in`; reversed, the swap feels mechanical.
 - **Both cards `position: absolute; inset: 0`** in the same fixed-size wrapper (sized to fit both states; the wrap never resizes).
 - **Don't `display: none` the outgoing** after the fade — leave it at `opacity: 0` so layout doesn't reflow.
-- **Inner content reveals after the container settles**; **climax dwell ≥ 1 s** after the final state + subline land.
+- **Primary title/icon inside `#incoming` MUST reveal WITH `#incoming`** (or within `<= 0.10s`) — NEVER leave all children of `#incoming` hidden at `opacity: 0` until after the container settles; **climax dwell ≥ 1 s** after the final state + subline land.
 
 ## See also
 
