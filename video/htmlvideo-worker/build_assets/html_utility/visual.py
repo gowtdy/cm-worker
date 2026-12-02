@@ -40,7 +40,10 @@ DEFAULT_REPAIR_ROUNDS = 2
 # shared-stage spec; 24000 avoids Turn-1 cap hits on adaptive-thinking Qianfan.
 DEFAULT_DESIGN_THINKING_TOKENS = 24000
 DEFAULT_BLUEPRINT_MAX_CHARS = 5000
-DEFAULT_PREFIX_WARMUP_SECONDS = 5.0
+# P0-3 (6b0d1517): Phase B on deepseek-v4.1-flash hits only the 768-token system
+# cache (0 shared user-prefix cache gain from staggering F1), so 5.0s warmup was
+# pure dead wait. Default to 0.0s; override via HTMLVIDEO_PREFIX_WARMUP_SECONDS.
+DEFAULT_PREFIX_WARMUP_SECONDS = 0.0
 # Blueprints built exclusively for multi-pane software/UI screencasts: Phase A
 # must not assign them to conceptual/checklist/editorial frames.
 UI_ONLY_BLUEPRINTS = frozenset({"panel-edit-live-sync", "cursor-ui-demo"})
@@ -513,9 +516,9 @@ def _build_design_prompt(
         "`##` headings — it joins the pre-written palette/type under the existing "
         "`## Video direction` heading; keep each bold item concise at 1–2 sentences, "
         "≤ 250 words total across Section 1): color role-mapping (which candy = which "
-        "emphasis; text on white/cream surfaces MUST use `ink` — light/warm candies "
-        "like `yellow`, `lime`, `mint`, `peach`, `lavender`, `sky` are for pill/badge "
-        "FILLS only, NEVER text color on light surfaces), motion grammar, "
+        "emphasis; text on white/cream surfaces MUST use `ink` — ALL candy tokens "
+        "(`coral`, `yellow`, `lime`, `mint`, `peach`, `lavender`, `sky`, `violet`) are "
+        "for pill/badge/bar FILLS only, NEVER text color on light surfaces), motion grammar, "
         "rhythm/held-frames (name the breather vs reveal-cascade frame numbers), "
         "caption keep-out (root `captions.html` owns the bottom 17% — NEVER design, "
         "mention, or place an in-frame caption band, subtitle strip, or bottom rule), "
@@ -526,8 +529,9 @@ def _build_design_prompt(
         "**Shared stage** (which adjacent frames share one stage, the title text, "
         "and the COMPLETE numbered list of short slot labels that stay identical "
         "across every shared frame so inactive slots dim rather than turn "
-        "blank/`—`/renamed; describe ONLY semantics and slot-state progression — "
-        "NEVER invent card widths (`cqw`), column counts, single-vs-double card "
+        "blank/`—`/renamed; describe ONLY semantics and ONE static per-frame rail "
+        "state (`dim` / `active` / `done` — NEVER write `active then done` within a "
+        "single frame); NEVER invent card widths (`cqw`), column counts, single-vs-double card "
         "structure or Flex/Grid geometry here: `## Shared stage spec` below is the "
         "single source of truth for stage geometry and `frame-packets` builds it "
         "as a two-part scaffold — a static pinned `.hf-stage-lockup` status rail "
@@ -1043,8 +1047,9 @@ def _build_worker_prompt(
         "treat each frame's pre-stamped slot states as READ-ONLY (`active` shows `◦`, "
         "`done` shows `✓`; describe them AS-IS, never instruct turning an `active` slot "
         "into checked mid-frame). (4) Text on white/cream "
-        "surfaces MUST use `ink`; light candies (`yellow`/`lime`/`mint`/`peach`) are "
-        "pill fills only, never text on light surfaces — \"no text on candy fills\" "
+        "surfaces MUST use `ink`; ALL candies (`coral`/`yellow`/`lime`/`mint`/`peach`/"
+        "`lavender`/`sky`/`violet`) are pill/badge/bar fills only, NEVER CSS text color "
+        "on white/cream surfaces — \"no text on candy fills\" "
         "applies ONLY to text placed directly over a colored fill background, so white/"
         "cream cards or pills with a colored side-stripe/icon MUST still carry concise "
         "ink label text (never leave a full-width pill row blank). (5) NEVER fabricate quantitative "
@@ -1052,10 +1057,20 @@ def _build_worker_prompt(
         "`$10M`) — nor literal placeholders (`— figure —`, `{metric}`) — unless those "
         "exact numbers appear in `BRIEF.md` or this frame's `voiceover`; when no source "
         "numbers exist, use qualitative labels (e.g. `Growing` / `Profitable`, `Steep` / "
-        "`Fair`), unnumbered progress bars, or check icons instead. (6) Bind at most "
+        "`Fair`), unnumbered progress bars, or check icons instead. When adapting "
+        "`dataviz-countup` inside `#stage-card`, keep all 2–3 gauges/bars in a single "
+        "static side-by-side row (CSS grid, camera fixed — NEVER choreograph horizontal "
+        "camera-pan traversal across off-card instruments or multi-axis custom chart grids). "
+        "(6) Bind at most "
         "1–2 micro-interactions to any single word or phrase (e.g. type-on + color "
         "accent, OR pop + underline — NEVER stack character typing + trailing caret + "
-        "simultaneous underline draw + background/color flip on the same word).\n\n"
+        "simultaneous underline draw + background/color flip on the same word). "
+        "(7) When a split/comparison card arrives in Scene 1/2, its header pill or "
+        "primary label MUST arrive with the card (<=0.4s) — never park empty bordered "
+        "cards on screen waiting until Scene 3 for all text; when a prior strip/lockup "
+        "recedes into the background behind a new centered card, fade it to "
+        "`autoAlpha <= 0.10` or clear the center card's bounds so clipped old text never "
+        "peeks out behind the new card edge.\n\n"
         "`- rules:` is REQUIRED (a reply without it is rejected and re-dispatched): 1–3 "
         "ids MAX (never >3; extra rule recipes bloat the HTML worker prompt), plain "
         "comma-separated, each an exact rule id from the list below. Pick ONLY the "

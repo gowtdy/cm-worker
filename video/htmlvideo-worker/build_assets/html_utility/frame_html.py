@@ -353,10 +353,10 @@ DEFAULT_MAX_HEDGES = 9
 DEFAULT_HEDGE_EFFORT = "low"
 HEDGE_POLL_SECONDS = 5
 HEDGE_DIR = os.path.join(".hyperframes", "hedge")
-# Cross-frame prefix KV cache warm-up: give frame #1 a 5s head-start so the
-# gateway finishes prefill of the shared ~14k-token prefix before siblings fan out.
+# Cross-frame prefix KV cache warm-up: give frame #1 a 1.5s head-start so the
+# gateway finishes prefill of the shared prefix before siblings fan out (P0-3 6b0d1517).
 PREFIX_WARMUP_ENV = "HTMLVIDEO_PREFIX_WARMUP_SECONDS"
-DEFAULT_PREFIX_WARMUP_SECONDS = 5.0
+DEFAULT_PREFIX_WARMUP_SECONDS = 1.5
 # A hedge races a stripped minimal-motion fallback (blueprint + recipes stripped)
 # at low effort (verified 2026-11-26 on deepseek-v4-pro-0813: 54s, 0 thinking,
 # valid selfcheck), bounded to 1 turn / 24000 cap / 180s (6b07fd3a).
@@ -921,11 +921,10 @@ def _worker_prompt(
             rich_note += (
                 "\n- Shared-stage scaffold: the pinned `.hf-stage-lockup` and "
                 "`#stage-card` are ALREADY built with collision-free cross-frame CSS "
-                "— KEEP `.hf-stage-*` styles and DOM intact (never move, resize, "
-                "re-label, or animate `.hf-stage-lockup` scale/position; every slot "
-                "already contains both `.hf-stage-dot` and `.hf-stage-check`, so "
-                "checking off a slot only toggles their display/color or calls "
-                "`__hf.draw` on the existing `.hf-stage-check path`), drop "
+                "— KEEP `.hf-stage-*` styles, DOM, and `data-skeleton=\"stage\"` intact "
+                "(`.hf-stage-lockup` and its `[data-slot-index]` states are READ-ONLY "
+                "per frame — NEVER move, resize, re-label, or target `.hf-stage-*` / "
+                "`[data-slot-index]` in `<script>`), drop "
                 "`data-skeleton` from `#stage-card`, and author this frame's hero "
                 "content INSIDE `#stage-card`. When the storyboard prose describes "
                 "a different card width, column count, single-card layout, or "
@@ -959,11 +958,13 @@ def _worker_prompt(
             f"- Scope is exactly one file: {frame_file} (driver writes it from "
             f"your `<template>…</template>` output; do NOT Read "
             f"`.hyperframes/frame-packets/{frame_id}.dispatch.md`).{rich_note}\n"
-            f"- Thinking discipline: plan layout & timing in <=15 short bullets — "
-            f"NEVER draft raw CSS rules, HTML markup, or GSAP code blocks inside "
-            f"thinking; use clean preset offsets (e.g. ±480/±220px or CSS grid/flex) "
-            f"directly instead of iterative pixel-collision math in thinking, and emit "
-            f"code once directly in `<template>…</template>`.\n"
+            f"- Thinking discipline: cap planning at <=12 short bullets (element roles + "
+            f"scene timestamps ONLY, <=400 words total) — NEVER draft raw CSS rules, "
+            f"HTML markup, SVG `<path d=\"…\">` / `viewBox` coordinate math, or GSAP "
+            f"`tl.*` code blocks inside thinking; use static CSS grid/flex (no `xPercent` "
+            f"track-panning math) and simple round SVG viewBox coords (`0 0 100 100` or "
+            f"`0 0 400 160`) directly on the first pass, then emit `<template>…</template>` "
+            f"immediately.\n"
             f"- Reply ONLY with the complete `<template>…</template>` fragment "
             f"(no markdown commentary; on unrecoverable failure reply only: "
             f"`fail {frame_id}: <reason>`).{skeleton_sec}"
@@ -1024,8 +1025,12 @@ token VALUES (hex, font families) are always exact.
   subtitle bar (`captions.html` owns `y > 83cqh`); use `display: flex` or
   `display: grid` (`padding`, `gap`, `box-sizing: border-box`) inside cards and
   side-by-side panels instead of raw `position: absolute` row/column offsets;
-  keep text on white/cream surfaces in dark `ink` (never yellow/lime/mint/peach
-  text on white); NEVER set `white-space: nowrap` on multi-word sentences or
+  keep text on white/cream surfaces in dark `ink` (ALL candies — coral `#E85D4E`,
+  yellow, lime, mint, peach, lavender, sky, violet — are for pill/badge/bar FILLS
+  only, NEVER CSS text `color:` on white/cream); inline highlight pills around
+  serif words MUST include vertical padding (e.g. `padding: 0.08em 0.45em;
+  line-height: 1.15`) so ascenders never touch the 2px border;
+  NEVER set `white-space: nowrap` on multi-word sentences or
   headlines (>4 words — only short pill/badge labels may use `nowrap`), and keep
   sentence containers within `max-width: 84cqw` with wrapping enabled so text
   never clips off-canvas; when replacing or shrinking an element A into a new
