@@ -268,6 +268,7 @@ def video_create(payload):
             notes=notes,
             style_preset=style,
             arc=arc,
+            voice=f"{modelcat}|{modelname}".strip("|") or None,
             task_id=task_id,
         )
         cost_init = r.cost
