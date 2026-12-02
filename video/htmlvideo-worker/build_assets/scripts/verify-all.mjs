@@ -40,7 +40,7 @@
  *          verify: snapshot only, and only after the mechanical gate passes.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { KNOWN_FAILURES } from "./known-failures.mjs";
@@ -222,16 +222,130 @@ function visualGate() {
   return 1;
 }
 
-function verify() {
-  const rc = mechanicalGate();
-  if (rc !== 0) return rc;
-  return visualGate();
+function runAsync(cmd, args, { timeout = 300_000, signal = null } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { cwd: videodir, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve(res);
+    };
+    const killTree = () => {
+      try { child.kill("SIGTERM"); } catch {}
+    };
+    const onAbort = () => {
+      killTree();
+      finish({ error: "aborted", status: null, stdout, stderr });
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      killTree();
+      finish({ error: `timeout after ${timeout / 1000}s`, status: null, stdout, stderr });
+    }, timeout);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    child.on("error", (err) => finish({ error: err.message, status: null, stdout, stderr }));
+    child.on("close", (code) => finish({ error: null, status: code, stdout, stderr }));
+  });
+}
+
+async function visualGateAsync(signal) {
+  const out = [];
+  const err = [];
+  out.push("\n── visual gate (snapshot + pixels) ──\n");
+  const mp = await runAsync("node", ["/app/scripts/frame-midpoints.mjs", "--videodir", videodir], { timeout: 30_000, signal });
+  if (signal?.aborted) return { status: 2, out, err };
+  if (mp.error || !mp.stdout.trim()) {
+    err.push(`verify-all: frame midpoints unavailable: ${mp.error || "empty output"}\n`);
+    return { status: 2, out, err };
+  }
+  const AT = mp.stdout.trim();
+  if (mp.stderr.trim()) out.push("  " + mp.stderr.trim().split("\n").join("\n  ") + "\n");
+  out.push(`  AT: ${AT}\n`);
+  const snap = await runAsync("npx", ["hyperframes", "snapshot", videodir, "--at", AT, "--no-end", "--describe", "false"], { timeout: 300_000, signal });
+  if (signal?.aborted) return { status: 2, out, err };
+  if (snap.error || snap.status !== 0) {
+    err.push(`verify-all: snapshot failed: ${snap.error || combined(snap)}\n`);
+    return { status: 2, out, err };
+  }
+  if (snap.stdout) out.push(snap.stdout);
+  if (snap.stderr) err.push(snap.stderr);
+  const vp = await runAsync("python3", ["/app/scripts/verify-pixels.py", "--videodir", videodir], { timeout: 120_000, signal });
+  if (signal?.aborted) return { status: 2, out, err };
+  if (vp.stdout) out.push(vp.stdout + (vp.stdout.endsWith("\n") ? "" : "\n"));
+  if (vp.stderr) err.push(vp.stderr);
+  if (vp.error) {
+    err.push(`verify-all: verify-pixels unavailable: ${vp.error}\n`);
+    return { status: 2, out, err };
+  }
+  if (vp.status === 0) {
+    out.push("\nverify-all: MECHANICAL+VISUAL PASS — contact sheet written, pixels clean.\n");
+    out.push("VISUAL_GATE: PASS\n");
+    return { status: 0, out, err };
+  }
+  out.push(`\nverify-all: MECHANICAL PASS / VISUAL FAIL (pixels) — contact sheet written, pixels FAIL (${vp.status}).\n`);
+  out.push("VISUAL_GATE: FAIL\n");
+  return { status: 1, out, err };
+}
+
+async function verify() {
+  const parallelFlag = (process.env.HTMLVIDEO_VERIFY_PARALLEL || "1").trim().toLowerCase();
+  if (["0", "false", "off", "no"].includes(parallelFlag)) {
+    const rc = mechanicalGate();
+    if (rc !== 0) return rc;
+    return visualGate();
+  }
+  // P0-1 (6b0d1517): run mechanical gate (verify-report) and visual gate
+  // (midpoints -> snapshot -> verify-pixels) concurrently. Preserve exact
+  // stdout & exit-code contract: if mechanical gate fails, abort visual gate
+  // and never emit VISUAL_GATE.
+  const ac = new AbortController();
+  const mechPromise = runAsync("node", ["/app/scripts/verify-report.mjs", "--videodir", videodir], { timeout: 600_000 });
+  const visPromise = visualGateAsync(ac.signal);
+
+  const rep = await mechPromise;
+  console.log("\n── mechanical gate (verify-report) ──");
+  if (rep.stdout) process.stdout.write(rep.stdout + (rep.stdout.endsWith("\n") ? "" : "\n"));
+  if (rep.stderr) process.stderr.write(rep.stderr + (rep.stderr.endsWith("\n") ? "" : "\n"));
+  if (rep.error) {
+    ac.abort();
+    await visPromise;
+    console.error(`verify-all: verify-report ${rep.error}`);
+    return 2;
+  }
+  if (rep.status !== 0) {
+    ac.abort();
+    await visPromise;
+    console.log(
+      `\nverify-all: mechanical gate FAIL (report exit ${rep.status}) — visual gate not opened. `
+      + "Fix the findings above, then rerun the verify phase (prepare already ran).",
+    );
+    return rep.status;
+  }
+
+  const vis = await visPromise;
+  for (const s of vis.out) process.stdout.write(s);
+  for (const s of vis.err) process.stderr.write(s);
+  return vis.status;
 }
 
 console.log(`══ verify-all [${phase}] ══`);
 console.log("videodir:", videodir);
 let rc = 0;
 if (phase === "all" || phase === "prepare") rc = prepare();
-if (rc === 0 && (phase === "all" || phase === "verify")) rc = verify();
+if (rc === 0 && (phase === "all" || phase === "verify")) rc = await verify();
 if (rc === 0 && phase === "visual") rc = visualGate();
 process.exit(rc);
