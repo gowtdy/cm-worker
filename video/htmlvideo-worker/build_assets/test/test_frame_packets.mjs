@@ -1405,6 +1405,85 @@ tl.set('[data-slot-index="2"]', { attr: { "data-state": "done" } }, 0.2);
   assert.notStrictEqual(rBadStage.status, 0, "script mutating [data-slot-index] must fail");
   assert.ok(rBadStage.stderr.includes("shared_stage_script_mutation"), rBadStage.stderr);
 
+  // P1-1 (6b0d1517 F3/F6): shared_stage_script_mutation must still fire when data-skeleton="stage" is stripped
+  const badStageStripped = join(dirNtm, "04-bad-stage-stripped.html");
+  writeFileSync(badStageStripped, readFileSync(badStageMut, "utf8").replace(/ data-skeleton="stage"/g, ""));
+  const rBadStageStripped = spawnSync("node", [join(ROOT, "scripts", "frame-selfcheck.mjs"), badStageStripped], { encoding: "utf8" });
+  assert.notStrictEqual(rBadStageStripped.status, 0, "stripped data-skeleton stage mutation must still fail");
+  assert.ok(rBadStageStripped.stderr.includes("shared_stage_script_mutation"), rBadStageStripped.stderr);
+
+  // P1-1 (6b0d1517 F9): fromTo with immediateRender: false and no t=0 hide must fail
+  const badFromTo = join(dirNtm, "09-bad-fromto.html");
+  writeFileSync(badFromTo, `<template>
+<div id="root" data-composition-id="09-bad-fromto" data-width="1920" data-height="1080" data-duration="5">
+  <div class="clip bg" data-start="0" data-duration="5" data-track-index="0"></div>
+  <div class="f9-cta-pill">Run the check</div>
+</div>
+<style>.bg{position:absolute;inset:0;}.f9-cta-pill{color:#1A1A1A;}</style>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+<script>
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+window.__timelines["09-bad-fromto"] = tl;
+tl.fromTo(".f9-cta-pill", { autoAlpha: 0, scale: 0.8 }, { autoAlpha: 1, scale: 1, duration: 0.5, immediateRender: false }, 2.6);
+</script>
+</template>`);
+  const rBadFromTo = spawnSync("node", [join(ROOT, "scripts", "frame-selfcheck.mjs"), badFromTo], { encoding: "utf8" });
+  assert.notStrictEqual(rBadFromTo.status, 0, "unhidden immediateRender:false fromTo must fail");
+  assert.ok(rBadFromTo.stderr.includes("fromto_immediate_render_false_unhidden"), rBadFromTo.stderr);
+
+  // P1-1 (6b0d1517 F5): candy foreground text on light surface must fail
+  const badCandyText = join(dirNtm, "05-bad-candy.html");
+  writeFileSync(badCandyText, `<template>
+<div id="root" data-composition-id="05-bad-candy" data-width="1920" data-height="1080" data-duration="5">
+  <div class="clip bg" data-start="0" data-duration="5" data-track-index="0"></div>
+  <span class="ctt-steep">Steep</span>
+</div>
+<style>.bg{position:absolute;inset:0;}.ctt-steep{color:#E85D4E;}</style>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+<script>
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+window.__timelines["05-bad-candy"] = tl;
+tl.fromTo(".ctt-steep", { autoAlpha: 0 }, { autoAlpha: 1, duration: 0.5 }, 0.2);
+</script>
+</template>`);
+  const rBadCandy = spawnSync("node", [join(ROOT, "scripts", "frame-selfcheck.mjs"), badCandyText], { encoding: "utf8" });
+  assert.notStrictEqual(rBadCandy.status, 0, "coral text on light surface must fail");
+  assert.ok(rBadCandy.stderr.includes("candy_text_on_light_surface"), rBadCandy.stderr);
+
+  // P1-1 (6b0d1517 F7): empty card dead window (>1.8s) must fail
+  const badBlankCard = join(dirNtm, "07-bad-blank-card.html");
+  writeFileSync(badBlankCard, `<template>
+<div id="root" data-composition-id="07-bad-blank-card" data-width="1920" data-height="1080" data-duration="7">
+  <div class="clip bg" data-start="0" data-duration="7" data-track-index="0"></div>
+  <div id="f7-left" class="f7-card"><span class="f7-pill">Bought</span><div class="f7-row"><span>Thesis holds</span></div></div>
+</div>
+<style>.bg{position:absolute;inset:0;}.f7-card{background:#FFF;}</style>
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+<script>
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+window.__timelines["07-bad-blank-card"] = tl;
+tl.set(".f7-pill", { autoAlpha: 0 }, 0);
+tl.set(".f7-row", { autoAlpha: 0 }, 0);
+tl.fromTo("#f7-left", { autoAlpha: 0, x: -300 }, { autoAlpha: 1, x: 0, duration: 0.8 }, 2.4);
+tl.fromTo(".f7-pill", { autoAlpha: 0 }, { autoAlpha: 1, duration: 0.4 }, 5.1);
+tl.fromTo(".f7-row", { autoAlpha: 0 }, { autoAlpha: 1, duration: 0.4 }, 5.5);
+</script>
+</template>`);
+  const rBadBlank = spawnSync("node", [join(ROOT, "scripts", "frame-selfcheck.mjs"), badBlankCard], { encoding: "utf8" });
+  assert.notStrictEqual(rBadBlank.status, 0, "blank card dead window >1.8s must fail");
+  assert.ok(rBadBlank.stderr.includes("empty_card_dead_window"), rBadBlank.stderr);
+
+  // P0-1 (6b0d1517): frame-midpoints must skip captions overlay
+  const mpIdx = join(dirNtm, "index.html");
+  writeFileSync(mpIdx, `<div id="el-01-hook" data-composition-src="compositions/frames/01-hook.html" data-start="0" data-duration="6"></div>
+<div id="el-captions" data-composition-src="compositions/captions.html" data-start="0" data-duration="60"></div>`);
+  const rMp = spawnSync("node", [join(ROOT, "scripts", "frame-midpoints.mjs"), "--index", mpIdx], { encoding: "utf8" });
+  assert.strictEqual(rMp.status, 0, rMp.stderr);
+  assert.strictEqual(rMp.stdout.trim(), "3", "frame-midpoints must exclude captions layer");
+
   // P0-1 dual mirror & concurrency=2 check
   const audioA = readFileSync(join(ROOT, "skills", "media-use", "audio", "scripts", "audio_aiflow.mjs"), "utf8");
   const audioB = readFileSync(join(ROOT, ".claude", "skills", "media-use", "audio", "scripts", "audio_aiflow.mjs"), "utf8");

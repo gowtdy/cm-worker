@@ -602,7 +602,8 @@ class PromptShapeTest(unittest.TestCase):
         self.assertIn("**Shared stage**", p)
         self.assertIn("COMPLETE numbered list of short slot labels", p)
         self.assertIn("NEVER design, mention, or place an in-frame caption band", p)
-        self.assertIn("light/warm candies", p)
+        self.assertIn("ALL candy tokens", p)
+        self.assertIn("ONE static per-frame rail", p)
         self.assertIn("F2→F3", p)
         self.assertIn("parser-anchor", p)
 
@@ -1261,6 +1262,11 @@ class SharedStageAndHedgeOptimizationTest(unittest.TestCase):
         self.assertIn("NEVER set `white-space: nowrap` on multi-word sentences", prompt)
         self.assertIn("never ghost side-by-side", prompt)
         self.assertIn('<svg preserveAspectRatio="none">', prompt)
+        # P0-2 / P0-3 / P1-2 (6b0d1517) assertions
+        self.assertEqual(vis.DEFAULT_PREFIX_WARMUP_SECONDS, 0.0)
+        self.assertEqual(fh.DEFAULT_PREFIX_WARMUP_SECONDS, 1.5)
+        self.assertIn("ALL candies — coral `#E85D4E`", prompt)
+        self.assertIn("<=12 short bullets", prompt)
 
         # P1-4: _minimal_dispatch_text keeps compact snippets by default, strips full & blueprint
         snip_dispatch = (
