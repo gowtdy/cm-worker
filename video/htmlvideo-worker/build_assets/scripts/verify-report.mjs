@@ -154,7 +154,7 @@ if (lint.error) {
     const filesLabel = j.filesScanned ?? (reusedLintJson ? "check.lint" : "?");
     say(`  ok=${j.ok}  errors=${j.errorCount}  warnings=${j.warningCount}  infos=${j.infoCount}  files=${filesLabel}`);
     for (const f of j.findings) {
-      const file = rel(f.file || "?");
+      const file = rel(f.file || f.sourceFile || "?");
       if (f.severity === "error") {
         lintErrors.push({
           file,

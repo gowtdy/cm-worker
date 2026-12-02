@@ -292,6 +292,13 @@ export function alignWordsToScript(asrWords, scriptText) {
   return aligned;
 }
 
+/** Strip dangling em/en dashes or semicolons at the end of a displayed caption group (6b0fc5df P2-2). */
+export function cleanGroupTailWord(text) {
+  const s = String(text ?? "");
+  const stripped = s.replace(/\s*[—–;]+\s*$/u, "");
+  return stripped || s;
+}
+
 // ── grouping params ───────────────────────────────────────────────────────────
 const SILENCE_GAP = 0.18; // s of silence between words → split
 const TAIL_PAD = 0.12; // s the group lingers after its last word
@@ -406,18 +413,19 @@ function runBuild(argv) {
     const next = groups[gi + 1];
     let end = r3(last.end + TAIL_PAD);
     if (next && next.words[0].start < end) end = r3(next.words[0].start);
+    const cleanedWords = g.words.map((w, wi) => ({
+      id: `caption-word-${gi}-${wi}`,
+      text: wi === g.words.length - 1 ? cleanGroupTailWord(w.text) : w.text,
+      start: r3(w.start),
+      end: r3(w.end),
+    }));
     return {
       id: `caption-group-${gi}`,
       frame: g.frame,
       start: r3(first.start),
       end,
-      text: g.words.map((w) => w.text).join(" "),
-      words: g.words.map((w, wi) => ({
-        id: `caption-word-${gi}-${wi}`,
-        text: w.text,
-        start: r3(w.start),
-        end: r3(w.end),
-      })),
+      text: cleanedWords.map((w) => w.text).join(" "),
+      words: cleanedWords,
     };
   });
 

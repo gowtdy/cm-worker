@@ -354,7 +354,7 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
     }
     const hiddenFromTargets = new Set();
     for (const [targetArg, fromArg] of ftCalls) {
-      if (/\b(?:autoAlpha|opacity)\s*:\s*0(?:\.0+)?\b/.test(fromArg)) {
+      if (/\b(?:autoAlpha|opacity)\s*:\s*0(?:\.0+)?(?![.\d])/.test(fromArg)) {
         hiddenFromTargets.add(targetArg.trim());
       }
     }
@@ -364,8 +364,9 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
         /^0(?:\.0+)?$/.test(pos)
         || /^["'](?:0|scene1)["']$/.test(pos);
       const fromVisible = /\b(?:autoAlpha|opacity)\s*:\s*(?:0?\.[1-9]\d*|1(?:\.0+)?)\b/.test(fromArg);
-      const toHidden = /\b(?:autoAlpha|opacity)\s*:\s*0(?:\.0+)?\b/.test(toArg);
-      const isCleanExit = fromVisible && toHidden && !hiddenFromTargets.has(targetArg.trim());
+      const fromFullOpacity = /\b(?:autoAlpha|opacity)\s*:\s*1(?:\.0+)?(?![.\d])/.test(fromArg);
+      const toHidden = /\b(?:autoAlpha|opacity)\s*:\s*0(?:\.0+)?(?![.\d])/.test(toArg);
+      const isCleanExit = fromFullOpacity && toHidden && !hiddenFromTargets.has(targetArg.trim());
       const fromDecorLeak = /\btextDecoration(?:Line)?\s*:\s*["'][^"']*line-through[^"']*["']/i.test(fromArg);
       const hasNoImm = /\bimmediateRender\s*:\s*false\b/.test(fromArg) || /\bimmediateRender\s*:\s*false\b/.test(toArg);
       if (!isZeroPos && ((fromVisible && !isCleanExit) || fromDecorLeak) && !hasNoImm) {
@@ -847,16 +848,32 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
       const tokens = sel.match(/[#.][A-Za-z_-][A-Za-z0-9_-]*/g) || [];
       const candidates = new Set([sel.trim()]);
       if (tokens.length) candidates.add(tokens[tokens.length - 1]);
+      const matchesCandidates = (targetList) => {
+        for (const raw of targetList) {
+          const parts = raw.split(",").map((s) => s.trim());
+          for (const cand of candidates) {
+            if (parts.some((p) => p === cand || p.endsWith(" " + cand))) return true;
+          }
+        }
+        return false;
+      };
+      // Match single-string target: tl.set("#a, #b", { autoAlpha: 0 }, 0)
       for (const sm of allJs.matchAll(/\b(?:tl|timeline|gsap)\.set\s*\(\s*(["'`])((?:(?!\1).)+)\1\s*,\s*\{([^{}]+)\}(?:\s*,\s*([^)]+))?\)/g)) {
-        const setTarget = sm[2];
         const setVars = sm[3];
         const setPos = sm[4] ? resolvePos(sm[4]) : 0;
         if (setPos !== null && setPos > 0.05) continue;
         if (!/\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(setVars)) continue;
-        const parts = setTarget.split(",").map((s) => s.trim());
-        for (const cand of candidates) {
-          if (parts.some((p) => p === cand || p.endsWith(" " + cand))) return true;
-        }
+        if (matchesCandidates([sm[2]])) return true;
+      }
+      // Match array target: tl.set(["#a", "#b"], { autoAlpha: 0 }, 0) (6b0fc5df F7#2)
+      for (const sm of allJs.matchAll(/\b(?:tl|timeline|gsap)\.set\s*\(\s*\[([^\]]+)\]\s*,\s*\{([^{}]+)\}(?:\s*,\s*([^)]+))?\)/g)) {
+        const setVars = sm[2];
+        const setPos = sm[3] ? resolvePos(sm[3]) : 0;
+        if (setPos !== null && setPos > 0.05) continue;
+        if (!/\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(setVars)) continue;
+        const items = [];
+        for (const qm of sm[1].matchAll(/(["'`])((?:(?!\1).)+)\1/g)) items.push(qm[2]);
+        if (matchesCandidates(items)) return true;
       }
       return false;
     };
@@ -1113,7 +1130,8 @@ try {
     dir = parent;
   }
   if (frameMd) {
-    const ramp = new Set(parseFrameFamilies(fs.readFileSync(frameMd, "utf8")).map((f) => normFamily(f)));
+    const frameMdText = fs.readFileSync(frameMd, "utf8");
+    const ramp = new Set(parseFrameFamilies(frameMdText).map((f) => normFamily(f)));
     const { keys } = loadCliAliases();
     const declared = extractDeclaredFamilies(html);
     const google = extractGoogleFamilies(html);
@@ -1131,6 +1149,56 @@ try {
           seen.add(name);
           warn(`font_dead_fallback: "${name}" is an orphan fallback (not primary) — drop it`);
         });
+      }
+    }
+
+    // --- P2-2 (6b0fc5df F6): off_palette_color --------------------------------
+    // Catch vivid off-palette hexes (e.g. bright green #5db872 in code-editorial)
+    // that violate frame.md's declared colors: palette. Controlled by
+    // FRAME_SELFCHECK_PALETTE (default 1 = FAIL; 0 = WARN).
+    const parseHexRgb = (raw) => {
+      let h = String(raw || "").replace(/^#/, "").trim();
+      if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+      if (h.length !== 6 || !/^[0-9a-fA-F]{6}$/.test(h)) return null;
+      return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+    };
+    const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(frameMdText);
+    const colorBlockMatch = fmMatch ? /^colors:\s*(?:#.*)?\r?\n((?:[ \t]+.*\r?\n?)*)/m.exec(fmMatch[1]) : null;
+    const paletteRgbs = [];
+    if (colorBlockMatch) {
+      for (const hm of colorBlockMatch[1].matchAll(/#[0-9a-fA-F]{3,6}\b/g)) {
+        const rgb = parseHexRgb(hm[0]);
+        if (rgb) paletteRgbs.push(rgb);
+      }
+    }
+    if (paletteRgbs.length >= 2) {
+      const palFlag = (process.env.FRAME_SELFCHECK_PALETTE || "1").trim().toLowerCase();
+      const enforcePalette = !["0", "false", "off", "no"].includes(palFlag);
+      const styleAndSvg = [
+        ...[...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map((m) =>
+          m[1].replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\.hf-stage-[^{]*\{[^}]*\}/g, " "),
+        ),
+        ...[...html.matchAll(/\b(?:style|fill|stroke)\s*=\s*(["'])([\s\S]*?)\1/gi)].map((m) => m[2]),
+      ].join("\n");
+      const seenBad = new Set();
+      for (const hm of styleAndSvg.matchAll(/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g)) {
+        const hex = `#${hm[1].toLowerCase()}`;
+        if (seenBad.has(hex)) continue;
+        const rgb = parseHexRgb(hex);
+        if (!rgb) continue;
+        const chroma = Math.max(rgb[0], rgb[1], rgb[2]) - Math.min(rgb[0], rgb[1], rgb[2]);
+        if (chroma <= 40) continue; // ignore neutral black/white/gray/muted cream tints
+        let minDist = Infinity;
+        for (const p of paletteRgbs) {
+          const d = Math.hypot(rgb[0] - p[0], rgb[1] - p[1], rgb[2] - p[2]);
+          if (d < minDist) minDist = d;
+        }
+        if (minDist > 60) {
+          seenBad.add(hex);
+          const msg = `off-palette vivid hex color "${hex}" (min RGB dist ${Math.round(minDist)} > 60 from frame.md palette) — use a declared frame.md accent token (off_palette_color)`;
+          if (enforcePalette) fail(msg);
+          else warn(msg);
+        }
       }
     }
   }

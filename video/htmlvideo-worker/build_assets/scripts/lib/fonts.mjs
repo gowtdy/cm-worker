@@ -345,7 +345,27 @@ function uniq(list) {
   return out;
 }
 
-function pruneHtml(html, dropName) {
+function pickReplacementFamily(frameFamilies, genericHint) {
+  if (!frameFamilies || !frameFamilies.length) return null;
+  const g = (genericHint || "").toLowerCase();
+  if (g === "monospace" || g === "ui-monospace") {
+    const mono = frameFamilies.find((f) => /\b(mono|code|courier|consolas)\b/i.test(f));
+    if (mono) return mono;
+  } else if (g === "serif" || g === "ui-serif") {
+    const serif = frameFamilies.find((f) => /\b(serif|garamond|bodoni|baskerville|playfair|georgia|newsreader|fraunces)\b/i.test(f));
+    if (serif) return serif;
+  } else if (g === "sans-serif" || g === "ui-sans-serif" || g === "system-ui") {
+    const sans = frameFamilies.find((f) => !/\b(mono|code|serif|garamond|bodoni|baskerville|playfair|georgia|newsreader|fraunces)\b/i.test(f));
+    if (sans) return sans;
+  }
+  return frameFamilies[0];
+}
+
+function formatFamilyToken(name) {
+  return /\s/.test(name) ? `"${name}"` : `"${name}"`;
+}
+
+function pruneHtml(html, dropName, { prunePrimary = false, frameFamilies = [] } = {}) {
   const dropped = [];
   const apply = (css) => {
     const masked = maskNoise(css);
@@ -362,13 +382,33 @@ function pruneHtml(html, dropName) {
       const parts = val.split(",");
       const kept = [];
       let any = false;
+      const primaryNorm = normFamily(parts[0]);
+      const primaryIsOrphan = Boolean(
+        prunePrimary && primaryNorm && !GENERIC_FAMILIES.has(primaryNorm) && dropName(primaryNorm),
+      );
       parts.forEach((p, i) => {
         const n = normFamily(p);
+        if (i === 0 && primaryIsOrphan) {
+          any = true;
+          dropped.push(n);
+          return;
+        }
         if (i > 0 && n && !GENERIC_FAMILIES.has(n) && dropName(n)) {
           any = true;
           dropped.push(n);
         } else kept.push(p.trim());
       });
+      if (primaryIsOrphan) {
+        const hasValidNamed = kept.some((p) => {
+          const n = normFamily(p);
+          return n && !GENERIC_FAMILIES.has(n);
+        });
+        if (!hasValidNamed) {
+          const genericHint = kept.map((p) => normFamily(p)).find((n) => n && GENERIC_FAMILIES.has(n)) || "";
+          const rep = pickReplacementFamily(frameFamilies, genericHint);
+          if (rep) kept.unshift(formatFamilyToken(rep));
+        }
+      }
       if (!any) out += css.slice(last, end);
       else {
         out +=
@@ -446,8 +486,13 @@ export function planFile(html, opts = {}) {
   let pruned = stripped;
   let dropped = [];
   if (allowPrune) {
+    const envFlag = (process.env.HTMLVIDEO_FONT_PRUNE_PRIMARY || "1").trim().toLowerCase();
+    const prunePrimary =
+      opts.prunePrimary !== undefined
+        ? Boolean(opts.prunePrimary)
+        : !["0", "false", "off", "no"].includes(envFlag);
     const dropName = (n) => !frameSet.has(n) && !declared.has(n) && !google.has(n) && !aliasHas(n);
-    const res = pruneHtml(stripped, dropName);
+    const res = pruneHtml(stripped, dropName, { prunePrimary, frameFamilies });
     pruned = res.html;
     dropped = res.dropped;
   }
