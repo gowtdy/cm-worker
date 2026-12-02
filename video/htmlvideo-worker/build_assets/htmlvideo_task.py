@@ -49,6 +49,7 @@ from html_utility.create_pipeline import (
     step_init,
     step_render,
     step_storyboard,
+    step_sync_duration,
     step_verify,
 )
 # CUDA调试建议：
@@ -298,6 +299,10 @@ def video_create(payload):
         if tv.visual.ret != 0:
             return _fail(logger, task_id, domain, tv.visual.msg)
 
+        r = step_sync_duration(logger, project_dir, task_id)
+        if r.ret != 0:
+            return _fail(logger, task_id, domain, r.msg)
+
         cf = parallel_caption_frames(logger, project_dir, task_id, domain)
         cost_caption = cf.caption.cost
         cost_packets = cf.frames.extra_costs.get("packets", 0.0)
@@ -367,7 +372,7 @@ def video_create(payload):
             msg = f'Error in gen_htmlvideo for task_id:{task_id}, worker:{WORKER_HOSTNAME}: {e}'
             update_task_status(logger, task_id, domain, TaskStatus.FAILED, payload_msg=msg)
             try:
-                if torch.cuda.is_available():
+                if torch.cuda.is_initialized() and torch.cuda.is_available():
                     torch.cuda.synchronize()
                     torch.cuda.empty_cache()
                     gc.collect()
@@ -377,7 +382,7 @@ def video_create(payload):
 
         # 任务结束：仅回收本轮推理显存碎片，不负责释放常驻模型主机内存
         try:
-            if torch.cuda.is_available():
+            if torch.cuda.is_initialized() and torch.cuda.is_available():
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
                 gc.collect()
