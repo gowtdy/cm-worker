@@ -78,21 +78,41 @@ def _request_origin(request) -> str:
     return f'{parsed.scheme}://{parsed.netloc}'
 
 
+def _signing_key(conf):
+    auth_keys = conf.get('auth_keys')
+    kid = conf.get('active_kid')
+    key = auth_keys.get(kid) if isinstance(auth_keys, dict) and kid else None
+    if not kid or not isinstance(key, str) or not key:
+        raise RuntimeError('active_kid not found in auth_keys')
+    return kid, key
+
+
+def _verify_key_for_kid(conf, kid):
+    if not isinstance(kid, str) or not kid:
+        return None
+    auth_keys = conf.get('auth_keys')
+    if not isinstance(auth_keys, dict):
+        return None
+    key = auth_keys.get(kid)
+    return key if isinstance(key, str) and key else None
+
+
 def issue_token(email, now=None, conf=None):
     conf = _conf(conf)
     now_ts = _now(now)
     exp = now_ts + int(conf['session_ttl'])
+    kid, key = _signing_key(conf)
     payload = {
         'sub': email,
         'typ': conf['token_typ'],
         'iat': now_ts,
         'exp': exp,
-        'kid': conf['auth_kid'],
+        'kid': kid,
         'aud': conf['site_id'],
     }
     payload_b64 = _b64url_encode(json.dumps(payload, separators=(',', ':')).encode('utf-8'))
     sig = hmac.new(
-        conf['auth_key'].encode('utf-8'),
+        key.encode('utf-8'),
         payload_b64.encode('ascii'),
         hashlib.sha256,
     ).digest()
@@ -110,20 +130,21 @@ def verify_token_with_reason(token, now=None, conf=None):
         conf = _conf(conf)
         now_ts = _now(now)
         payload_b64, sig_b64 = parts
+        payload = json.loads(_b64url_decode(payload_b64).decode('utf-8'))
+        if not isinstance(payload, dict):
+            return None, 'invalid_token'
+        key = _verify_key_for_kid(conf, payload.get('kid'))
+        if not key:
+            return None, 'invalid_token'
         sig = _b64url_decode(sig_b64)
         expected = hmac.new(
-            conf['auth_key'].encode('utf-8'),
+            key.encode('utf-8'),
             payload_b64.encode('ascii'),
             hashlib.sha256,
         ).digest()
         if not hmac.compare_digest(sig, expected):
             return None, 'invalid_token'
-        payload = json.loads(_b64url_decode(payload_b64).decode('utf-8'))
-        if not isinstance(payload, dict):
-            return None, 'invalid_token'
         if payload.get('typ') != conf['token_typ']:
-            return None, 'invalid_token'
-        if payload.get('kid') != conf['auth_kid']:
             return None, 'invalid_token'
         aud = payload.get('aud')
         if not isinstance(aud, str) or not aud:
@@ -156,6 +177,7 @@ class SessionInfo:
     iat: int
     exp: int
     site_id: str = ''
+    kid: str = ''
 
 
 def read_session_token(request, conf) -> str:
@@ -216,8 +238,8 @@ def warn_origin_domain_mismatch(request, domain, conf=None, logger=None):
     origin_host = normalize_domain(origin)
     site_id = conf.get('site_id') or ''
     allowed = conf.get('allowed_origins') or []
-    host_mismatch = bool(origin_host) and origin_host != domain_key
     origin_not_allowed = origin not in allowed
+    host_mismatch = origin_not_allowed and bool(origin_host) and origin_host != domain_key
     if not host_mismatch and not origin_not_allowed:
         return
     if logger is None:
@@ -344,15 +366,19 @@ def authenticate_request(
         exp = int(payload['exp'])
         email = payload['sub']
         site_id = conf.get('site_id') or ''
+        kid = payload.get('kid') or ''
     except Exception:
         log_auth_failure(kind, 'verify_error', request, conf, logger=logger)
         return None, 'verify_error'
 
-    return SessionInfo(email=email, iat=iat, exp=exp, site_id=site_id), None
+    return SessionInfo(email=email, iat=iat, exp=exp, site_id=site_id, kid=kid), None
 
 
 def should_renew(session, now=None, conf=None) -> bool:
     conf = _conf(conf)
+    active_kid = conf.get('active_kid') or ''
+    if getattr(session, 'kid', '') and active_kid and session.kid != active_kid:
+        return True
     now_ts = _now(now)
     remaining = session.exp - now_ts
     return remaining < (conf['session_ttl'] / 2)
