@@ -6,6 +6,7 @@ this file and restarting the service; there is no runtime overlay.
 """
 
 import copy
+import os
 from urllib.parse import urlparse
 
 
@@ -32,11 +33,21 @@ def normalize_domain(raw):
 
 
 def _caluma_site_conf():
+    auth_keys = {}
+    key_v2 = os.getenv('CALUMA_AUTH_KEY_V2', '').strip()
+    key_v1 = os.getenv('CALUMA_AUTH_KEY_V1', '').strip()
+    if key_v2:
+        auth_keys['v2'] = key_v2
+    if key_v1:
+        auth_keys['v1'] = key_v1
+    active_kid = 'v2'
+    if active_kid not in auth_keys:
+        raise RuntimeError('CALUMA_AUTH_KEY_V2 is not set')
     return {
         'site_id': 'caluma.ai',
-        'auth_key': 'yaJ8HLH9oIzRJTSGvdeDZMdh31NqTDqDFN_iYis1vs4',
-        'auth_kid': 'v1',
-        'session_ttl': 1800,
+        'active_kid': active_kid,
+        'auth_keys': auth_keys,
+        'session_ttl': 1209600,  # 14 days
         'google_client_id': (
             '186081097376-dgdb561s2hegvbsme0bcd4m3d2nq1gug.apps.googleusercontent.com'
         ),
@@ -56,6 +67,8 @@ def get_session_sites():
     caluma = _caluma_site_conf()
     return {
         caluma['site_id']: caluma,
+        'www.caluma.ai': caluma,
+        'api.caluma.ai': caluma,
     }
 
 
