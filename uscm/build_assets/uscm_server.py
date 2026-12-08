@@ -1,3 +1,16 @@
+"""USCM Server 接口列表（均为异步提交，结果由专门 check 接口查询）:
+
+- POST /api/genaudio      -> tts_endpoint          | TTS 语音合成 (gpu_gen_tts / gpu_gen_indextts)
+- POST /api/gensound      -> gensoundTask          | 音效生成 (gpu_gen_sound)
+- POST /api/extractaudio  -> extractaudio_endpoint | 音频提取 (audio_extract)
+- POST /api/cover         -> cover_endpoint        | AI 翻唱 (gpu_cover)
+- POST /api/vocal         -> vocal_endpoint        | 人声分离/提取 (gpu_vocal)
+- POST /api/instrument    -> instrument_endpoint   | 伴奏提取/去人声 (gpu_instrument)
+- POST /api/video/intent  -> video_intent_endpoint | 视频意图识别 (video_intent)
+- POST /api/video/create  -> create_video          | 视频生成 (video_create)
+- POST /api/transcribe    -> transcribe_endpoint   | 语音转写 (transcribe_whisper)
+"""
+
 import os
 import time
 import logging
