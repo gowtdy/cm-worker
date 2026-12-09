@@ -36,6 +36,7 @@ from config.video_config import (
 from utility.auth_session import authenticate_request
 from utility.allused_voicemodels import get_common_model
 from cmwk_common.module_enum import ModuleType
+from cmwk_common.ret_code import RetCode
 from cmwk_common.util import gen_res_dict
 from utility.use_strategy import can_use_service
 from cmwk_common.userserver_producer import fetch_generate_counts, fetch_userinfo
@@ -103,7 +104,7 @@ def validate_request(logger: logging.Logger, real_ip: str, referer: str, reqid: 
     first_ip = real_ip.split(',')[0].strip() if real_ip else ""
     domain = domain.strip() if isinstance(domain, str) else str(domain or "").strip()
     if domain not in ALLOWED_DOMAINS:
-        ret = 1
+        ret = RetCode.ERROR
         msg = f'domain is invalid, reqid:{reqid}!'
         logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} refer:{referer}, msg: {msg}')
         return ret, msg, login, subscript
@@ -113,12 +114,10 @@ def validate_request(logger: logging.Logger, real_ip: str, referer: str, reqid: 
     if domain == "caluma.ai":
         session = None
         reason = ""
-        useret = 0
-        msg = "ok"
         # 先以未登录的情况验证是否可用
         ret, msg = can_use_service(domain, module, False, day_count, month_count)
         # 当用户在未登录时都可以使用服务时，不用检查用户是否登录，直接继续生成
-        if ret == 0:
+        if ret == RetCode.OK:
             return ret, msg, login, subscript
         # 当用户在未登录时不能使用服务时，检查用户是否登录
         if email:
@@ -126,8 +125,8 @@ def validate_request(logger: logging.Logger, real_ip: str, referer: str, reqid: 
             session, reason = authenticate_request(request, domain, logger=logger)
             if (session is None or session.email != email):
                 # 登录已过期，请重新登录
-                ret = 11
-                msg = 'Login expired, please login again!'
+                ret = RetCode.LOGIN_EXPIRED
+                msg = RetCode.LOGIN_EXPIRED.default_msg
                 logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} reason:{reason}, msg: {msg}, session:{session}')
                 login = 0
                 subscript = 0
@@ -148,45 +147,29 @@ def validate_request(logger: logging.Logger, real_ip: str, referer: str, reqid: 
                     f'fetch_userinfo failed ret:{ret_ui} msg:{msg_ui}'
                 )
             if subscript == 1:
-                return 0, "ok", login, subscript
+                return RetCode.OK, RetCode.OK.default_msg, login, subscript
             # 登录未订阅的情况
-            useret, msg = can_use_service(domain, module, True, day_count, month_count)
-            if useret == 0:
-                return 0, msg, login, subscript
+            ret, msg = can_use_service(domain, module, True, day_count, month_count)
+            if ret == RetCode.OK:
+                return RetCode.OK, msg, login, subscript
 
         if subscript == 100:
             # 订阅已过期
-            ret = 20
-            msg = 'subscription expired'
-            logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} reason:{reason}, msg: {msg}, session:{session}')
-            return ret, msg, login, subscript
+            ret = RetCode.SUBSCRIPTION_EXPIRED
+            msg = RetCode.SUBSCRIPTION_EXPIRED.default_msg
         elif subscript == 101:
-            ret = 21
-            msg = 'subscription limit exceeded'
-            logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} reason:{reason}, msg: {msg}, session:{session}')
-            return ret, msg, login, subscript
-        else:
-            if useret == 1:
-                ret = 10
-                msg = 'Please login to continue!'
-                logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} reason:{reason}, msg: {msg}, session:{session}')
-                return ret, msg, login, subscript
-            elif useret == 2:
-                ret = 12
-                msg = 'Free usage limit exceeded, please upgrade to a paid plan!'
-                logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} reason:{reason}, msg: {msg}, session:{session}')
-                return ret, msg, login, subscript
-        ret = useret
-        msg = msg
-    else :
-        ret = 1
+            ret = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED
+            msg = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED.default_msg
+
+        logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} reason:{reason}, msg: {msg}, session:{session}')
+        if login == 0:
+            subscript = 0
+        return ret, msg, login, subscript
+    else:
+        ret = RetCode.ERROR
         msg = f'domain is unsupported, reqid:{reqid}!'
         logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} refer:{referer}, msg: {msg}')
         return ret, msg, login, subscript
-
-    if login == 0:
-        subscript = 0
-    return ret, msg, login, subscript
 
 def validate_signature(logger: logging.Logger, timestamp, signature, text, datetime, reqid, first_ip, real_ip, userid, email, module: ModuleType = ModuleType.TTS):
     """
