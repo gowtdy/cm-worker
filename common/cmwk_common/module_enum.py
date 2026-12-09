@@ -1,4 +1,6 @@
+import datetime
 from enum import Enum, IntEnum
+from typing import Optional
 
 
 class AuthEnum(Enum):
@@ -21,6 +23,25 @@ class SubscriptionStatus(IntEnum):
     ACTIVE = 1            # 订阅有效（usable_lastday >= 今天）
     EXPIRED = 100         # 订阅已过期（usable_lastday 早于今天）
     LIMIT_EXCEEDED = 101  # 有效期内，额度已用完
+
+    @classmethod
+    def resolve(
+        cls,
+        lastday: Optional[datetime.date],
+        total_credits: Optional[int] = None,
+        used_credits: Optional[int] = None,
+        current_date: Optional[datetime.date] = None,
+    ) -> "SubscriptionStatus":
+        """根据有效期与额度计算用户订阅状态。"""
+        if lastday is None:
+            return cls.UNSUBSCRIBED
+        if current_date is None:
+            current_date = datetime.datetime.now().date()
+        if lastday < current_date:
+            return cls.EXPIRED
+        if total_credits is not None and total_credits > 0 and (used_credits or 0) >= total_credits:
+            return cls.LIMIT_EXCEEDED
+        return cls.ACTIVE
 
 
 class ToolType(Enum):
