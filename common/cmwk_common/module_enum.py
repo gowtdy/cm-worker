@@ -1,4 +1,4 @@
-from enum import Enum
+from enum import Enum, IntEnum
 
 
 class AuthEnum(Enum):
@@ -13,6 +13,14 @@ class UserEnum(Enum):
     AIVOICELAB_USER = "aivoice_user"
     TIKTOKVOICE_USER = "tiktokvoice_user"
     CALUMA_USER = "caluma_user"
+
+
+class SubscriptionStatus(IntEnum):
+    """用户订阅状态（对应 UserServer user_subscript）"""
+    UNSUBSCRIBED = 0      # 未订阅（usable_lastday 为空）
+    ACTIVE = 1            # 订阅有效（usable_lastday >= 今天）
+    EXPIRED = 100         # 订阅已过期（usable_lastday 早于今天）
+    LIMIT_EXCEEDED = 101  # 有效期内，额度已用完
 
 
 class ToolType(Enum):
