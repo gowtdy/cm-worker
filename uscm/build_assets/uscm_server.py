@@ -31,6 +31,7 @@ from utility.request_util import get_real_ip, parse_json_body, validate_request,
     validate_gender, validate_audio_url, validate_internal_tts_url, validate_video_create_params, \
     validate_video_intent_params
 from cmwk_common.module_enum import ModuleType
+from cmwk_common.ret_code import RetCode
 from cmwk_common.userserver_producer import post_generate_add
 from cmwk_common.task_payload import build_payload, dispatch
 from utility.allused_voicemodels import register_allused_voicemodels, get_common_model
@@ -99,7 +100,7 @@ MAX_SOUND_TEXT_LENGTH = 100
 #   21 - 订阅额度已用完
 @app.post("/api/genaudio")
 async def tts_endpoint(request: Request):
-    ret = 0
+    ret = RetCode.OK
     msg = 'ok'
 
     real_ip = get_real_ip(request)
@@ -130,19 +131,19 @@ async def tts_endpoint(request: Request):
     text = json_post_raw.get("text", '')
     # 验证文本长度
     ret, msg = validate_text_length(text, MAX_TTS_TEXT_LENGTH, 0, reqid, logger)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.info(f'reqid:{reqid}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid},' \
             f'email:{email}, refer:{referer}, textlen:{len(text)} {msg}!')
         return gen_res_dict(ret, msg)
     
     ret, msg = validate_signature(logger, timestamp, signature, text, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.TTS)
-    if ret != 0 :
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg, login, subscript = validate_request(logger, real_ip, referer, reqid, email, today, uid, ModuleType.TTS, domain, request)
     auth_info = {"islogin": login, "subscript": subscript}
-    if ret != 0 :
+    if ret != RetCode.OK:
         logger.info(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} email:{email} uid:{uid} ret:{ret}, msg:{msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -152,7 +153,7 @@ async def tts_endpoint(request: Request):
 
     model_entry = get_common_model(modelcat, modelname)
     if not model_entry:
-        ret = 1
+        ret = RetCode.ERROR
         msg = f'modelname:{modelname} is invalid, reqid:{reqid}!'
         logger.warning(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} modelcat:{modelcat}, modelname:{modelname}, msg:{msg}')
         return gen_res_dict(ret, msg, auth_info)
@@ -170,11 +171,11 @@ async def tts_endpoint(request: Request):
         ok, emo_type, emo_alpha, emo_err = parse_emo_params(json_post_raw, logger)
         if not ok:
             logger.warning(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} parse_emo_params failed: {emo_err}')
-            return gen_res_dict(1, emo_err, auth_info)
+            return gen_res_dict(RetCode.ERROR, emo_err, auth_info)
         ok2, speed, volume_db, sv_err = parse_speed_volume_params(json_post_raw, logger)
         if not ok2:
             logger.warning(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} parse_speed_volume_params failed: {sv_err}')
-            return gen_res_dict(1, sv_err, auth_info)
+            return gen_res_dict(RetCode.ERROR, sv_err, auth_info)
 
     task_cmd = '/api/genaudio'
     if tts_modeltype == "index-tts":
@@ -198,7 +199,7 @@ async def tts_endpoint(request: Request):
         logger, reqid, first_ip, email, uid, domain, real_ip, ModuleType.TTS,
         task_cmd=task_cmd, task_req=task_req,
     )
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} post_generate_add failed: {msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -206,14 +207,14 @@ async def tts_endpoint(request: Request):
         dispatch(task_sig, payload)
     except Exception as e:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} tts.delay failed: {e}')
-        return gen_res_dict(1, f'dispatch failed: {e}', auth_info)
+        return gen_res_dict(RetCode.ERROR, f'dispatch failed: {e}', auth_info)
 
     endtm = time.time()
     cost = int(endtm - tm)
 
     res = {
-        "ret": 0,
-        "msg": 'ok',
+        "ret": RetCode.OK,
+        "msg": RetCode.OK.default_msg,
         "task_id": reqid,
         "islogin": login,
         "subscript": subscript,
@@ -230,7 +231,7 @@ async def tts_endpoint(request: Request):
 # for web api, 异步提交生成；结果由专门 check 接口查询
 @app.post("/api/gensound")
 async def gensoundTask(request: Request):
-    ret = 0
+    ret = RetCode.OK
     msg = 'ok'
 
     real_ip = get_real_ip(request)
@@ -270,19 +271,19 @@ async def gensoundTask(request: Request):
 
     # 验证文本长度
     ret, msg = validate_text_length(text, MAX_SOUND_TEXT_LENGTH, 0, reqid, logger)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.info(f'reqid:{reqid}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid},' \
             f'email:{email}, refer:{referer}, length:{length}, num:{num} {msg}!')
         return gen_res_dict(ret, msg)
 
     ret, msg = validate_signature(logger, timestamp, signature, text, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.SOUND)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg, login, subscript = validate_request(logger, real_ip, referer, reqid, email, today, uid, ModuleType.SOUND, domain, request)
     auth_info = {"islogin": login, "subscript": subscript}
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.info(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} email:{email} uid:{uid} ret:{ret}, msg:{msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -293,7 +294,7 @@ async def gensoundTask(request: Request):
         logger, reqid, first_ip, email, uid, domain, real_ip, ModuleType.SOUND,
         task_cmd=task_cmd, task_req=task_req,
     )
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} post_generate_add failed: {msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -301,14 +302,14 @@ async def gensoundTask(request: Request):
         dispatch(gpu_gen_sound, payload)
     except Exception as e:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} gpu_gen_sound.delay failed: {e}')
-        return gen_res_dict(1, f'dispatch failed: {e}', auth_info)
+        return gen_res_dict(RetCode.ERROR, f'dispatch failed: {e}', auth_info)
 
     endtm = time.time()
     cost = int(endtm - tm)
 
     res = {
-        "ret": 0,
-        "msg": 'ok',
+        "ret": RetCode.OK,
+        "msg": RetCode.OK.default_msg,
         "task_id": reqid,
         "islogin": login,
         "subscript": subscript,
@@ -324,7 +325,7 @@ async def gensoundTask(request: Request):
 
 @app.post("/api/extractaudio")
 async def extractaudio_endpoint(request: Request):
-    ret = 0
+    ret = RetCode.OK
     msg = 'ok'
     task_cmd = '/api/extractaudio'
 
@@ -352,25 +353,25 @@ async def extractaudio_endpoint(request: Request):
     upurl = json_post_raw.get("upurl", '')
 
     if len(upurl.strip()) == 0:
-        ret = 1
+        ret = RetCode.ERROR
         msg = f'upurl is invalid, reqid:{reqid}!'
         logger.warning(f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} upurl:{upurl} referer:{referer}')
         return gen_res_dict(ret, msg)
 
     # 验证音频URL
     ret, msg, upfileinfo = validate_audio_url(upurl, reqid, first_ip, email, today, datetime, logger)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_audio_url failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg = validate_signature(logger, timestamp, signature, upurl, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.AUDIO_EXTRACTOR)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg, login, subscript = validate_request(logger, real_ip, referer, reqid, email, today, uid, ModuleType.AUDIO_EXTRACTOR, domain, request)
     auth_info = {"islogin": login, "subscript": subscript}
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.info(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} email:{email} uid:{uid} ret:{ret}, msg:{msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -380,7 +381,7 @@ async def extractaudio_endpoint(request: Request):
         logger, reqid, first_ip, email, uid, domain, real_ip, ModuleType.AUDIO_EXTRACTOR,
         task_cmd=task_cmd, task_req=task_req,
     )
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} post_generate_add failed: {msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -388,14 +389,14 @@ async def extractaudio_endpoint(request: Request):
         dispatch(audio_extract, payload)
     except Exception as e:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} audio_extract.delay failed: {e}')
-        return gen_res_dict(1, f'dispatch failed: {e}', auth_info)
+        return gen_res_dict(RetCode.ERROR, f'dispatch failed: {e}', auth_info)
 
     endtm = time.time()
     cost = int(endtm - tm)
 
     res = {
-        "ret": 0,
-        "msg": 'ok',
+        "ret": RetCode.OK,
+        "msg": RetCode.OK.default_msg,
         "task_id": reqid,
         "islogin": login,
         "subscript": subscript,
@@ -410,7 +411,7 @@ async def extractaudio_endpoint(request: Request):
 
 @app.post("/api/cover")
 async def cover_endpoint(request: Request):
-    ret = 0
+    ret = RetCode.OK
     msg = 'ok'
     task_cmd = '/api/cover'
 
@@ -443,31 +444,31 @@ async def cover_endpoint(request: Request):
     upgender = json_post_raw.get("upgender", '').lower()
 
     if not validate_gender(upgender) or not validate_gender(modelgender):
-        ret = 1
+        ret = RetCode.ERROR
         msg = f'upgender:{upgender} or modelgender:{modelgender} is invalid, reqid:{reqid}!'
         logger.warning(f'cover, reqid:{reqid} ip:{real_ip} uid:{uid} email:{email}, msg: {msg}')
         return gen_res_dict(ret, msg)
 
     if (len(modelname.strip()) == 0 or len(modelcat.strip()) == 0 or len(lang.strip()) == 0 or len(converturl.strip()) == 0):
-        ret = 1
+        ret = RetCode.ERROR
         msg = f'modelname:{modelname} or modelcat:{modelcat} or lang:{lang} or converturl:{converturl} is invalid, reqid:{reqid}!'
         logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email}, msg: {msg}')
         return gen_res_dict(ret, msg)
 
     # 验证音频URL
     ret, msg, upfileinfo = validate_audio_url(converturl, reqid, first_ip, email, today, datetime, logger)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_audio_url failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg = validate_signature(logger, timestamp, signature, converturl, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.COVER)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg, login, subscript = validate_request(logger, real_ip, referer, reqid, email, today, uid, ModuleType.COVER, domain, request)
     auth_info = {"islogin": login, "subscript": subscript}
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.info(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} ret:{ret}, msg:{msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -481,7 +482,7 @@ async def cover_endpoint(request: Request):
         logger, reqid, first_ip, email, uid, domain, real_ip, ModuleType.COVER,
         task_cmd=task_cmd, task_req=task_req,
     )
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} post_generate_add failed: {msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -489,11 +490,11 @@ async def cover_endpoint(request: Request):
         dispatch(gpu_cover, payload)
     except Exception as e:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} gpu_cover.delay failed: {e}')
-        return gen_res_dict(1, f'dispatch failed: {e}', auth_info)
+        return gen_res_dict(RetCode.ERROR, f'dispatch failed: {e}', auth_info)
 
     res = {
-        "ret": 0,
-        "msg": 'ok',
+        "ret": RetCode.OK,
+        "msg": RetCode.OK.default_msg,
         "task_id": reqid,
         "islogin": login,
         "subscript": subscript,
@@ -508,7 +509,7 @@ async def cover_endpoint(request: Request):
 
 @app.post("/api/vocal")
 async def vocal_endpoint(request: Request):
-    ret = 0
+    ret = RetCode.OK
     msg = 'ok'
     task_cmd = '/api/vocal'
 
@@ -536,25 +537,25 @@ async def vocal_endpoint(request: Request):
     upurl = json_post_raw.get("upurl", '')
 
     if len(upurl.strip()) == 0:
-        ret = 1
+        ret = RetCode.ERROR
         msg = f'upurl is invalid, reqid:{reqid}!'
         logger.warning(f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} upurl:{upurl} referer:{referer}')
         return gen_res_dict(ret, msg)
 
     # 验证音频URL
     ret, msg, upfileinfo = validate_audio_url(upurl, reqid, first_ip, email, today, datetime, logger)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_audio_url failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg = validate_signature(logger, timestamp, signature, upurl, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.VOCAL_ISOLATOR)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg, login, subscript = validate_request(logger, real_ip, referer, reqid, email, today, uid, ModuleType.VOCAL_ISOLATOR, domain, request)
     auth_info = {"islogin": login, "subscript": subscript}
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.info(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} ret:{ret}, msg:{msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -564,7 +565,7 @@ async def vocal_endpoint(request: Request):
         logger, reqid, first_ip, email, uid, domain, real_ip, ModuleType.VOCAL_ISOLATOR,
         task_cmd=task_cmd, task_req=task_req,
     )
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} post_generate_add failed: {msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -572,11 +573,11 @@ async def vocal_endpoint(request: Request):
         dispatch(gpu_vocal, payload)
     except Exception as e:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} gpu_vocal.delay failed: {e}')
-        return gen_res_dict(1, f'dispatch failed: {e}', auth_info)
+        return gen_res_dict(RetCode.ERROR, f'dispatch failed: {e}', auth_info)
 
     res = {
-        "ret": 0,
-        "msg": 'ok',
+        "ret": RetCode.OK,
+        "msg": RetCode.OK.default_msg,
         "task_id": reqid,
         "islogin": login,
         "subscript": subscript,
@@ -590,7 +591,7 @@ async def vocal_endpoint(request: Request):
 
 @app.post("/api/instrument")
 async def instrument_endpoint(request: Request):
-    ret = 0
+    ret = RetCode.OK
     msg = 'ok'
     task_cmd = '/api/instrument'
 
@@ -618,25 +619,25 @@ async def instrument_endpoint(request: Request):
     upurl = json_post_raw.get("upurl", '')
 
     if len(upurl.strip()) == 0:
-        ret = 1
+        ret = RetCode.ERROR
         msg = f'upurl is invalid, reqid:{reqid}!'
         logger.warning(f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} upurl:{upurl} referer:{referer}')
         return gen_res_dict(ret, msg)
 
     # 验证音频URL
     ret, msg, upfileinfo = validate_audio_url(upurl, reqid, first_ip, email, today, datetime, logger)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_audio_url failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg = validate_signature(logger, timestamp, signature, upurl, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.VOCAL_REMOVER)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg, login, subscript = validate_request(logger, real_ip, referer, reqid, email, today, uid, ModuleType.VOCAL_REMOVER, domain, request)
     auth_info = {"islogin": login, "subscript": subscript}
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.info(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} ret:{ret}, msg:{msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -646,7 +647,7 @@ async def instrument_endpoint(request: Request):
         logger, reqid, first_ip, email, uid, domain, real_ip, ModuleType.VOCAL_REMOVER,
         task_cmd=task_cmd, task_req=task_req,
     )
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} post_generate_add failed: {msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -654,11 +655,11 @@ async def instrument_endpoint(request: Request):
         dispatch(gpu_instrument, payload)
     except Exception as e:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} gpu_instrument.delay failed: {e}')
-        return gen_res_dict(1, f'dispatch failed: {e}', auth_info)
+        return gen_res_dict(RetCode.ERROR, f'dispatch failed: {e}', auth_info)
 
     res = {
-        "ret": 0,
-        "msg": 'ok',
+        "ret": RetCode.OK,
+        "msg": RetCode.OK.default_msg,
         "task_id": reqid,
         "islogin": login,
         "subscript": subscript,
@@ -672,7 +673,7 @@ async def instrument_endpoint(request: Request):
 
 @app.post("/api/video/intent")
 async def video_intent_endpoint(request: Request):
-    ret = 0
+    ret = RetCode.OK
     msg = 'ok'
     task_cmd = '/api/video/intent'
 
@@ -703,20 +704,20 @@ async def video_intent_endpoint(request: Request):
     ret, msg, video_params = validate_video_intent_params(
         logger, json_post_raw, content, uri, reqid, first_ip, real_ip, uid, email, referer,
     )
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_video_intent_params failed: {msg}')
         return gen_res_dict(ret, msg)
     source = video_params["source"]
     sign_text = video_params["sign_text"]
 
     ret, msg = validate_signature(logger, timestamp, signature, sign_text, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.VIDEO_INTENT)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} source:{source} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg, login, subscript = validate_request(logger, real_ip, referer, reqid, email, today, uid, ModuleType.VIDEO_INTENT, domain, request)
     auth_info = {"islogin": login, "subscript": subscript}
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.info(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} ret:{ret}, msg:{msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -729,7 +730,7 @@ async def video_intent_endpoint(request: Request):
         logger, reqid, first_ip, email, uid, domain, real_ip, ModuleType.VIDEO_INTENT,
         task_cmd=task_cmd, task_req=task_req,
     )
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} post_generate_add failed: {msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -737,11 +738,11 @@ async def video_intent_endpoint(request: Request):
         dispatch(video_intent, payload)
     except Exception as e:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} video_intent.delay failed: {e}')
-        return gen_res_dict(1, f'dispatch failed: {e}', auth_info)
+        return gen_res_dict(RetCode.ERROR, f'dispatch failed: {e}', auth_info)
 
     res = {
-        "ret": 0,
-        "msg": 'ok',
+        "ret": RetCode.OK,
+        "msg": RetCode.OK.default_msg,
         "task_id": reqid,
         "islogin": login,
         "subscript": subscript,
@@ -755,7 +756,7 @@ async def video_intent_endpoint(request: Request):
 
 @app.post("/api/video/create")
 async def create_video(request: Request):
-    ret = 0
+    ret = RetCode.OK
     msg = 'ok'
     task_cmd = '/api/video/create'
 
@@ -790,7 +791,7 @@ async def create_video(request: Request):
 
     message = json_post_raw.get("message", '')
     ret, msg = validate_signature(logger, timestamp, signature, message, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.VIDEO_CREATE)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} message:{message} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
@@ -798,14 +799,14 @@ async def create_video(request: Request):
     ret, msg, video_params = validate_video_create_params(
         logger, json_post_raw, content, reqid, first_ip, real_ip, uid, email, referer,
     )
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_video_create_params failed: {msg}')
         return gen_res_dict(ret, msg)
 
 
     ret, msg, login, subscript = validate_request(logger, real_ip, referer, reqid, email, today, uid, ModuleType.VIDEO_CREATE, domain, request)
     auth_info = {"islogin": login, "subscript": subscript}
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.info(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} ret:{ret}, msg:{msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -819,7 +820,7 @@ async def create_video(request: Request):
         logger, reqid, first_ip, email, uid, domain, real_ip, ModuleType.VIDEO_CREATE,
         task_cmd=task_cmd, task_req=task_req,
     )
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} post_generate_add failed: {msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -827,11 +828,11 @@ async def create_video(request: Request):
         dispatch(video_create, payload)
     except Exception as e:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} video_create.delay failed: {e}')
-        return gen_res_dict(1, f'dispatch failed: {e}', auth_info)
+        return gen_res_dict(RetCode.ERROR, f'dispatch failed: {e}', auth_info)
 
     res = {
-        "ret": 0,
-        "msg": 'ok',
+        "ret": RetCode.OK,
+        "msg": RetCode.OK.default_msg,
         "task_id": reqid,
         "islogin": login,
         "subscript": subscript,
@@ -848,7 +849,7 @@ VIDEO_TTS_TRANSCRIBE = "video_tts_transcribe"
 
 @app.post("/api/transcribe")
 async def transcribe_endpoint(request: Request):
-    ret = 0
+    ret = RetCode.OK
     msg = 'ok'
     task_cmd = '/api/transcribe'
 
@@ -877,7 +878,7 @@ async def transcribe_endpoint(request: Request):
 
     if output_format not in ALLOWED_TRANSCRIBE_FORMATS:
         logger.warning(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} Invalid format: {output_format}')
-        return gen_res_dict(1, f'Invalid format: {output_format}')
+        return gen_res_dict(RetCode.ERROR, f'Invalid format: {output_format}')
 
     if email == VIDEO_TTS_TRANSCRIBE:
         ret, msg, upfileinfo = validate_internal_tts_url(upurl, reqid, first_ip, email, today, datetime, logger)
@@ -885,18 +886,18 @@ async def transcribe_endpoint(request: Request):
     else:
         ret, msg, upfileinfo = validate_audio_url(upurl, reqid, first_ip, email, today, datetime, logger)
         validate_fn_name = 'validate_audio_url'
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.warning(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} {validate_fn_name} failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg = validate_signature(logger, timestamp, signature, upurl, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.TRANSCRIBE)
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.warning(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg, login, subscript = validate_request(logger, real_ip, referer, reqid, email, today, uid, ModuleType.TRANSCRIBE, domain, request)
     auth_info = {"islogin": login, "subscript": subscript}
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.info(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} ret:{ret}, msg:{msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -909,7 +910,7 @@ async def transcribe_endpoint(request: Request):
         logger, reqid, first_ip, email, uid, domain, real_ip, ModuleType.TRANSCRIBE,
         task_cmd=task_cmd, task_req=task_req,
     )
-    if ret != 0:
+    if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} post_generate_add failed: {msg}')
         return gen_res_dict(ret, msg, auth_info)
 
@@ -918,17 +919,17 @@ async def transcribe_endpoint(request: Request):
         if engine == 'whisper':
             dispatch(transcribe_whisper, payload)
         else:
-            return gen_res_dict(1, f'unsupported transcribe engine: {engine}', auth_info)
+            return gen_res_dict(RetCode.ERROR, f'unsupported transcribe engine: {engine}', auth_info)
     except Exception as e:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} transcribe_whisper.delay failed: {e}')
-        return gen_res_dict(1, f'dispatch failed: {e}', auth_info)
+        return gen_res_dict(RetCode.ERROR, f'dispatch failed: {e}', auth_info)
 
     endtm = time.time()
     cost = int(endtm - tm)
 
     res = {
-        "ret": 0,
-        "msg": 'ok',
+        "ret": RetCode.OK,
+        "msg": RetCode.OK.default_msg,
         "task_id": reqid,
         "islogin": login,
         "subscript": subscript,
