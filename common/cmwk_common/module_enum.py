@@ -69,6 +69,25 @@ class TaskStatus(Enum):
     VIDEO_VERIFIED = "video_verified"
     VIDEO_RENDERED = "video_rendered"
 
+
+class CreditStatus(Enum):
+    """定义生成任务的积分扣退状态"""
+    NONE = "none"                        # 免费或非积分任务
+    DEDUCTED = "deducted"                # 已预扣，任务执行中
+    SETTLED = "settled"                  # 任务完成，已正式核销
+    REFUNDED = "refunded"                # 任务失败/超时，已退还积分
+    REFUND_SKIPPED = "refund_skipped"    # 跨过期重订周期，不退回新周期额度
+
+
+class CreditChangeType(Enum):
+    """定义积分流水变动类型"""
+    TASK_DEDUCT = "task_deduct"          # 生成任务预扣
+    TASK_REFUND = "task_refund"          # 生成任务失败/超时全额退还
+    TASK_SETTLE_DIFF = "task_settle_diff"  # 生成任务完成差额退还
+    SUB_GRANT = "sub_grant"              # 有效期内续订累加发放
+    SUB_RESET_GRANT = "sub_reset_grant"  # 首订或过期重订重置发放
+    MANUAL_ADJUST = "manual_adjust"      # 人工调账
+
 class ModuleType(Enum):
     """定义系统支持的模块类型"""
     TTS = "tts"
