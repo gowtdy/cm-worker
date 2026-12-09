@@ -143,11 +143,11 @@ def fetch_userinfo(
     成功时 user_info 含 email / user_subscript / subscript_type /
     usable_firstday / usable_lastday；失败时为 None。
 
-    user_subscript 取值：
-      0   - 未订阅（usable_lastday 为空）
-      1   - 订阅有效（usable_lastday >= 今天）
-      100 - 订阅已过期（usable_lastday 早于今天）
-      101 - 有效期内，额度已经用完
+    user_subscript 取值（见 cmwk_common.module_enum.SubscriptionStatus）：
+      0   (UNSUBSCRIBED)   - 未订阅（usable_lastday 为空）
+      1   (ACTIVE)         - 订阅有效（usable_lastday >= 今天）
+      100 (EXPIRED)        - 订阅已过期（usable_lastday 早于今天）
+      101 (LIMIT_EXCEEDED) - 有效期内，额度已经用完
     """
     email = str(email or "").strip()
     domain = str(domain or "").strip()
