@@ -35,7 +35,7 @@ from config.video_config import (
 )
 from utility.auth_session import authenticate_request
 from utility.allused_voicemodels import get_common_model
-from cmwk_common.module_enum import ModuleType
+from cmwk_common.module_enum import ModuleType, SubscriptionStatus
 from cmwk_common.ret_code import RetCode
 from cmwk_common.util import gen_res_dict
 from utility.use_strategy import can_use_service
@@ -82,7 +82,13 @@ async def parse_json_body(request: Request, logger: logging.Logger = None):
             )
         return None, gen_res_dict(1, 'invalid json body')
 
-def validate_request(logger: logging.Logger, real_ip: str, referer: str, reqid: str, email: str, today: str, userid: int, module: ModuleType = ModuleType.TTS, domain: str = "", request: Request = None) -> tuple[int, str, int, int]:
+def parse_uid(raw_uid) -> str:
+    """将请求中的 uid 规范化为字符串（兼容 int / str / None；未传、空串或 0 统一为空串）。"""
+    if raw_uid is None or raw_uid == 0 or raw_uid == "":
+        return ""
+    return str(raw_uid).strip()
+
+def validate_request(logger: logging.Logger, real_ip: str, referer: str, reqid: str, email: str, today: str, userid: str | int, module: ModuleType = ModuleType.TTS, domain: str = "", request: Request = None) -> tuple[int, str, int, int]:
     """
     验证请求的合法性
 
@@ -95,12 +101,12 @@ def validate_request(logger: logging.Logger, real_ip: str, referer: str, reqid: 
 
     Returns:
         tuple[int, str, int, int]: (ret, msg, login, subscript)
-        login/subscript 为 0|1；login==0 时 subscript 恒为 0
+        login 为 0|1；subscript 为 SubscriptionStatus 值，login==0 时恒为 SubscriptionStatus.UNSUBSCRIBED
     """
     ret = 0
     msg = "ok"
     login = 0
-    subscript = 0
+    subscript = SubscriptionStatus.UNSUBSCRIBED
     first_ip = real_ip.split(',')[0].strip() if real_ip else ""
     domain = domain.strip() if isinstance(domain, str) else str(domain or "").strip()
     if domain not in ALLOWED_DOMAINS:
@@ -109,61 +115,60 @@ def validate_request(logger: logging.Logger, real_ip: str, referer: str, reqid: 
         logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} refer:{referer}, msg: {msg}')
         return ret, msg, login, subscript
 
-    day_count, month_count = fetch_generate_counts(logger, reqid, first_ip, email, userid, domain, module)
-    logger.debug(f'11 reqid:{reqid} ip:{real_ip} email:{email} domain:{domain} day_count:{day_count} month_count:{month_count}')
     if domain == "caluma.ai":
-        session = None
-        reason = ""
-        # 先以未登录的情况验证是否可用
-        ret, msg = can_use_service(domain, module, False, day_count, month_count)
-        # 当用户在未登录时都可以使用服务时，不用检查用户是否登录，直接继续生成
-        if ret == RetCode.OK:
-            return ret, msg, login, subscript
-        # 当用户在未登录时不能使用服务时，检查用户是否登录
+        email = email.strip() if isinstance(email, str) else str(email or "").strip()
         if email:
-            # 验证用户的登录信息
+            # 传入 email 时先验证登录态，避免未鉴权 email 触发计次或伪造身份
             session, reason = authenticate_request(request, domain, logger=logger)
-            if (session is None or session.email != email):
+            if session is None or session.email != email:
                 # 登录已过期，请重新登录
                 ret = RetCode.LOGIN_EXPIRED
                 msg = RetCode.LOGIN_EXPIRED.default_msg
                 logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} reason:{reason}, msg: {msg}, session:{session}')
-                login = 0
-                subscript = 0
-                return ret, msg, login, subscript
+                return ret, msg, 0, SubscriptionStatus.UNSUBSCRIBED
+
             login = 1
-            # user_subscript==1 才算有效订阅；0/100/101/查询失败均按未订阅走免费额度
+            # 仅 SubscriptionStatus.ACTIVE 算有效订阅；其他状态/查询失败均按未订阅走免费额度
             ret_ui, msg_ui, user_info = fetch_userinfo(logger, reqid, email, domain)
             if ret_ui == 0 and isinstance(user_info, dict):
                 try:
-                    subscript = int(user_info.get("user_subscript", 0))
+                    subscript = int(user_info.get("user_subscript", SubscriptionStatus.UNSUBSCRIBED))
                 except (TypeError, ValueError):
                     logger.warning(f'reqid:{reqid} email:{email} domain:{domain!r} '
                         f'fetch_userinfo failed ret:{ret_ui} msg:{msg_ui}, user_info:{user_info}')
-                    subscript = 0
+                    subscript = SubscriptionStatus.UNSUBSCRIBED
             else:
                 logger.warning(
                     f'reqid:{reqid} email:{email} domain:{domain!r} '
                     f'fetch_userinfo failed ret:{ret_ui} msg:{msg_ui}'
                 )
-            if subscript == 1:
+            if subscript == SubscriptionStatus.ACTIVE:
                 return RetCode.OK, RetCode.OK.default_msg, login, subscript
-            # 登录未订阅的情况
+
+            # 登录未有效订阅的情况，按登录免费额度校验
+            day_count, month_count = fetch_generate_counts(logger, reqid, first_ip, email, userid, domain, module)
+            logger.debug(f'11 reqid:{reqid} ip:{real_ip} email:{email} domain:{domain} day_count:{day_count} month_count:{month_count}')
             ret, msg = can_use_service(domain, module, True, day_count, month_count)
             if ret == RetCode.OK:
                 return RetCode.OK, msg, login, subscript
 
-        if subscript == 100:
-            # 订阅已过期
-            ret = RetCode.SUBSCRIPTION_EXPIRED
-            msg = RetCode.SUBSCRIPTION_EXPIRED.default_msg
-        elif subscript == 101:
-            ret = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED
-            msg = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED.default_msg
+            if subscript == SubscriptionStatus.EXPIRED:
+                # 订阅已过期
+                ret = RetCode.SUBSCRIPTION_EXPIRED
+                msg = RetCode.SUBSCRIPTION_EXPIRED.default_msg
+            elif subscript == SubscriptionStatus.LIMIT_EXCEEDED:
+                ret = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED
+                msg = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED.default_msg
 
-        logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} reason:{reason}, msg: {msg}, session:{session}')
-        if login == 0:
-            subscript = 0
+            logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} reason:{reason}, msg: {msg}, session:{session}')
+            return ret, msg, login, subscript
+
+        # 未传入 email（游客）：按未登录额度校验
+        day_count, month_count = fetch_generate_counts(logger, reqid, first_ip, "", userid, domain, module)
+        logger.debug(f'11 reqid:{reqid} ip:{real_ip} email:{email} domain:{domain} day_count:{day_count} month_count:{month_count}')
+        ret, msg = can_use_service(domain, module, False, day_count, month_count)
+        if ret != RetCode.OK:
+            logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} msg: {msg}')
         return ret, msg, login, subscript
     else:
         ret = RetCode.ERROR
