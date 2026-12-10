@@ -73,6 +73,7 @@ def post_generate_add(
     module: ModuleType = ModuleType.TTS,
     task_cmd: str = "",
     task_req: str = "",
+    credits_cost: int = 0,
 ) -> tuple[int, str]:
     """向 UserServer /inapi/generateadd 写入一条生成记录；失败只记日志，不抛异常。"""
     ret = 0
@@ -109,6 +110,7 @@ def post_generate_add(
         "task_id": reqid,
         "task_cmd": task_cmd or "",
         "task_req": task_req or "",
+        "credits_cost": int(credits_cost or 0),
     }
     try:
         response = httpx.post(
