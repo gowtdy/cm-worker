@@ -30,7 +30,7 @@ from cmwk_common.util import gen_res_dict
 from utility.request_util import get_real_ip, parse_json_body, parse_uid, validate_request, validate_signature, validate_text_length, \
     validate_gender, validate_audio_url, validate_internal_tts_url, validate_video_create_params, \
     validate_video_intent_params
-from cmwk_common.module_enum import ModuleType
+from cmwk_common.module_enum import ModuleType, SubscriptionStatus
 from cmwk_common.ret_code import RetCode
 from cmwk_common.userserver_producer import post_generate_add
 from cmwk_common.task_payload import build_payload, dispatch
@@ -38,6 +38,11 @@ from utility.allused_voicemodels import register_allused_voicemodels, get_common
 from utility.voice_settings import parse_emo_params, parse_speed_volume_params
 from config.comm_config import DEFAULT_USER_FIRST_IP
 from config.transcribe_routing import resolve_transcribe_engine
+from config.credits_config import (
+    estimate_tts_credits,
+    estimate_video_intent_credits,
+    estimate_video_credits,
+)
 
 from tasks_interface import gpu_gen_tts, gpu_gen_indextts, gpu_gen_sound, audio_extract, gpu_cover, gpu_vocal, \
     gpu_instrument, transcribe_whisper, video_intent, video_create
@@ -195,9 +200,13 @@ async def tts_endpoint(request: Request):
         )
         task_sig = gpu_gen_tts
     task_req = json.dumps(payload, ensure_ascii=False)
+    credits_cost = 0
+    # 对于订阅用户进行 credit 预扣除
+    if login and subscript == SubscriptionStatus.ACTIVE:
+        credits_cost = estimate_tts_credits(text)
     ret, msg = post_generate_add(
         logger, reqid, first_ip, email, uid, domain, real_ip, ModuleType.TTS,
-        task_cmd=task_cmd, task_req=task_req,
+        task_cmd=task_cmd, task_req=task_req, credits_cost=credits_cost,
     )
     if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} post_generate_add failed: {msg}')
@@ -290,9 +299,13 @@ async def gensoundTask(request: Request):
     task_cmd = '/api/gensound'
     payload = build_payload(reqid, uid, email, domain, text=text, length=length, num=num)
     task_req = json.dumps(payload, ensure_ascii=False)
+    credits_cost = 0
+    # 对于订阅用户进行 credit 预扣除
+    if login and subscript == SubscriptionStatus.ACTIVE:
+        credits_cost = estimate_video_sound_credits()
     ret, msg = post_generate_add(
         logger, reqid, first_ip, email, uid, domain, real_ip, ModuleType.SOUND,
-        task_cmd=task_cmd, task_req=task_req,
+        task_cmd=task_cmd, task_req=task_req, credits_cost=credits_cost,
     )
     if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} post_generate_add failed: {msg}')
@@ -726,9 +739,13 @@ async def video_intent_endpoint(request: Request):
         content=content, uri=uri, source=source,
     )
     task_req = json.dumps(payload, ensure_ascii=False)
+    credits_cost = 0
+    # 对于订阅用户进行 credit 预扣除
+    if login and subscript == SubscriptionStatus.ACTIVE:
+        credits_cost = estimate_video_intent_credits()
     ret, msg = post_generate_add(
         logger, reqid, first_ip, email, uid, domain, real_ip, ModuleType.VIDEO_INTENT,
-        task_cmd=task_cmd, task_req=task_req,
+        task_cmd=task_cmd, task_req=task_req, credits_cost=credits_cost,
     )
     if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} post_generate_add failed: {msg}')
@@ -816,9 +833,13 @@ async def create_video(request: Request):
         **video_params,
     )
     task_req = json.dumps(payload, ensure_ascii=False)
+    credits_cost = 0
+    # 对于订阅用户进行 credit 预扣除
+    if login and subscript == SubscriptionStatus.ACTIVE:
+        credits_cost = estimate_video_credits(video_params["duration"])
     ret, msg = post_generate_add(
         logger, reqid, first_ip, email, uid, domain, real_ip, ModuleType.VIDEO_CREATE,
-        task_cmd=task_cmd, task_req=task_req,
+        task_cmd=task_cmd, task_req=task_req, credits_cost=credits_cost,
     )
     if ret != RetCode.OK:
         logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} post_generate_add failed: {msg}')
