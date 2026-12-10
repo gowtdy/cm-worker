@@ -1,3 +1,4 @@
+import math
 import os
 import shutil
 import subprocess
@@ -89,3 +90,47 @@ def render_video(
     summary = [line for line in tail_out.strip().splitlines() if line.strip()][-6:]
     logger.info("render_video task_id:%s ok, cli_tail:\n%s", task_id, "\n".join(summary))
     return ret, msg
+
+
+def probe_video_duration_s(
+    output_path: str,
+    logger: logging.Logger | None = None,
+    timeout_s: float = 5.0,
+) -> float | None:
+    """使用 ffprobe 读取渲染成品 MP4 的真实媒体时长（秒）；任何异常安全降级返回 None。"""
+    if not output_path or not os.path.isfile(output_path):
+        return None
+    if shutil.which("ffprobe") is None:
+        if logger:
+            logger.warning("probe_video_duration_s skipped: ffprobe not found on PATH")
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                output_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if proc.returncode != 0:
+            if logger:
+                logger.warning(
+                    "ffprobe duration failed rc=%s stderr=%s path=%s",
+                    proc.returncode, (proc.stderr or "").strip()[:200], output_path,
+                )
+            return None
+        val = float((proc.stdout or "").strip())
+        if not math.isfinite(val) or val <= 0:
+            if logger:
+                logger.warning("ffprobe duration non-positive/non-finite val=%r path=%s", val, output_path)
+            return None
+        return val
+    except Exception as exc:
+        if logger:
+            logger.warning("ffprobe duration exception path=%s err=%s", output_path, exc)
+        return None
