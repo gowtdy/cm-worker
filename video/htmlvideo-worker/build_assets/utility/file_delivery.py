@@ -51,6 +51,7 @@ class SyncJob:
     proxies: List[RsyncProxy] = field(default_factory=list)
     transport: str = "quic"
     domain: str = ""
+    actual_credits_cost: Optional[int] = None
 
 
 class FileTransport(Protocol):
@@ -149,10 +150,14 @@ def complete_sync_job(
     used = used_transport if used_transport is not None else job.transport
     if ok:
         uri = f"/outdt{job.short_uri_prefix}/{job.output_file}"
-        update_task_status(logger, job.task_id, job.domain, TaskStatus.COMPLETE, uri=uri)
+        update_task_status(
+            logger, job.task_id, job.domain, TaskStatus.COMPLETE,
+            uri=uri, actual_credits_cost=job.actual_credits_cost,
+        )
         logger.info(
             f"async_sync_complete task_id={job.task_id} uri={uri} "
-            f"transport={job.transport} used_transport={used} fallback={fallback}"
+            f"transport={job.transport} used_transport={used} fallback={fallback} "
+            f"actual_credits_cost={job.actual_credits_cost}"
         )
     else:
         msg = err_msg or "sync_files failed"

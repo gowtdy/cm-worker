@@ -11,7 +11,27 @@ from cmwk_common.module_enum import ModuleType
 
 _GENERATECOUNTS_TIMEOUT_SEC = 3.0
 _GENERATEADD_TIMEOUT_SEC = 3.0
+_GENERATEADD_MAX_ATTEMPTS = 2
 _USERINFO_TIMEOUT_SEC = 3.0
+
+
+def extract_remaining_credits(info: dict | None) -> int | None:
+    """从 userinfo 或 generateadd 响应中提取剩余可用积分；字段缺失时返回 None。"""
+    if not isinstance(info, dict):
+        return None
+    if info.get("remaining_credits") is not None:
+        try:
+            return max(int(info["remaining_credits"]), 0)
+        except (TypeError, ValueError):
+            return None
+    total = info.get("total_credits")
+    used = info.get("used_credits", 0)
+    if total is not None:
+        try:
+            return max(int(total) - int(used or 0), 0)
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 def _userserver_base_url(logger: logging.Logger, reqid: str, caller: str) -> str | None:
@@ -62,7 +82,7 @@ def fetch_generate_counts(
         return 0, 0
 
 
-def post_generate_add(
+def post_generate_add_detail(
     logger: logging.Logger,
     reqid: str,
     first_ip: str,
@@ -74,28 +94,30 @@ def post_generate_add(
     task_cmd: str = "",
     task_req: str = "",
     credits_cost: int = 0,
-) -> tuple[int, str]:
-    """向 UserServer /inapi/generateadd 写入一条生成记录；失败只记日志，不抛异常。"""
-    ret = 0
-    msg = "ok"
+) -> tuple[int, str, dict]:
+    """向 UserServer /inapi/generateadd 写入一条生成记录并透传响应详情。
+
+    凭借服务端 uk_generate_taskid_domain 唯一索引幂等特性，在遇到瞬时网络传输/超时异常时
+    使用同一 task_id 最多重试 1 次，避免服务端已扣费但上游未收到响应导致的积分悬空。
+    失败只记日志，不抛异常。
+    """
     generate_type = module.value
+    domain = domain.strip() if isinstance(domain, str) else str(domain or "").strip()
     if not domain or not first_ip or generate_type is None:
-        ret = 1
         msg = f'firstip:{first_ip!r} or domain:{domain!r} is empty'
         logger.warning(
             f'reqid:{reqid} generateadd failed, {msg}, generate_type:{generate_type} module:{module}'
         )
-        return ret, msg
+        return 1, msg, {}
 
     base = _userserver_base_url(logger, reqid, "generateadd")
     if not base:
-        ret = 1
         msg = "generateadd failed"
         logger.error(
             f'reqid:{reqid} generateadd failed, msg:{msg}, '
             f'missing US_COMMON_USERSERVER_HOST or US_COMMON_USERSERVER_PORT'
         )
-        return ret, msg
+        return 1, msg, {}
 
     url = f"{base}/inapi/generateadd"
     uid = "" if userid in (None, "", 0) else str(userid)
@@ -112,23 +134,62 @@ def post_generate_add(
         "task_req": task_req or "",
         "credits_cost": int(credits_cost or 0),
     }
-    try:
-        response = httpx.post(
-            url, json=payload, headers=bearer_auth_header(), timeout=_GENERATEADD_TIMEOUT_SEC,
-        )
-        response.raise_for_status()
-        parsed = response.json()
-        ret = parsed.get("ret")
-        if ret != 0:
-            msg = f'generateadd failed'
-            logger.error(f'reqid:{reqid}, {msg}, bad response:{response.text[:500]}')
-            return ret, msg
-    except (httpx.HTTPError, TypeError, ValueError) as exc:
-        ret = 1
-        msg = f'generateadd failed, url:{url} err:{exc}'
-        logger.error(f'reqid:{reqid} {msg}')
-        return ret, msg
 
+    last_err = None
+    for attempt in range(1, _GENERATEADD_MAX_ATTEMPTS + 1):
+        try:
+            response = httpx.post(
+                url, json=payload, headers=bearer_auth_header(), timeout=_GENERATEADD_TIMEOUT_SEC,
+            )
+            response.raise_for_status()
+            parsed = response.json()
+            if not isinstance(parsed, dict) or "ret" not in parsed:
+                logger.error(f'reqid:{reqid} domain:{domain} generateadd bad response:{response.text[:500]}')
+                return 1, "generateadd bad response", {}
+            ret = int(parsed.get("ret", 1))
+            msg = str(parsed.get("msg") or ("ok" if ret == 0 else "generateadd failed"))
+            if ret != 0:
+                logger.warning(
+                    f'reqid:{reqid} domain:{domain} generateadd rejected '
+                    f'ret:{ret} msg:{msg} response:{response.text[:500]}'
+                )
+                return ret, msg, parsed
+            return 0, msg, parsed
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_err = exc
+            if attempt < _GENERATEADD_MAX_ATTEMPTS:
+                logger.warning(
+                    f'reqid:{reqid} domain:{domain} generateadd transient error '
+                    f'(attempt {attempt}/{_GENERATEADD_MAX_ATTEMPTS}), retrying with same task_id: {exc}'
+                )
+                continue
+        except (httpx.HTTPError, TypeError, ValueError) as exc:
+            last_err = exc
+            break
+
+    msg = f'generateadd failed, url:{url} err:{last_err}'
+    logger.error(f'reqid:{reqid} domain:{domain} {msg}')
+    return 1, msg, {}
+
+
+def post_generate_add(
+    logger: logging.Logger,
+    reqid: str,
+    first_ip: str,
+    email: str,
+    userid,
+    domain: str,
+    allip_address: str,
+    module: ModuleType = ModuleType.TTS,
+    task_cmd: str = "",
+    task_req: str = "",
+    credits_cost: int = 0,
+) -> tuple[int, str]:
+    """向 UserServer /inapi/generateadd 写入一条生成记录；失败只记日志，不抛异常。"""
+    ret, msg, _ = post_generate_add_detail(
+        logger, reqid, first_ip, email, userid, domain, allip_address,
+        module=module, task_cmd=task_cmd, task_req=task_req, credits_cost=credits_cost,
+    )
     return ret, msg
 
 

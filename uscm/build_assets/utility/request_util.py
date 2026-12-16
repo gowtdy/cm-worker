@@ -35,12 +35,23 @@ from config.video_config import (
 )
 from utility.auth_session import authenticate_request
 from utility.allused_voicemodels import get_common_model
-from cmwk_common.module_enum import ModuleType, SubscriptionStatus
+from cmwk_common.credits_policy import normalize_domain
+from cmwk_common.module_enum import ModuleType, SubscriptionStatus, TaskStatus
 from cmwk_common.ret_code import RetCode
+from cmwk_common.task_payload import dispatch
 from cmwk_common.util import gen_res_dict
 from utility.use_strategy import can_use_service
-from cmwk_common.userserver_producer import fetch_generate_counts, fetch_userinfo
+from cmwk_common.userserver_producer import (
+    extract_remaining_credits,
+    fetch_generate_counts,
+    fetch_userinfo,
+    post_generate_add_detail,
+)
+from cmwk_common.userserver_worker import update_task_status
 from utility.util import aiflow_hmac_signature
+
+# 内部转写子调用账号（父任务已统一扣费，跳过用户登录鉴权与积分扣减）
+VIDEO_TTS_TRANSCRIBE = "video_tts_transcribe"
 
 # 常量定义
 MAX_FREE_TRIES = 4
@@ -88,9 +99,21 @@ def parse_uid(raw_uid) -> str:
         return ""
     return str(raw_uid).strip()
 
-def validate_request(logger: logging.Logger, real_ip: str, referer: str, reqid: str, email: str, today: str, userid: str | int, module: ModuleType = ModuleType.TTS, domain: str = "", request: Request = None) -> tuple[int, str, int, int]:
+def validate_request(
+    logger: logging.Logger,
+    real_ip: str,
+    referer: str,
+    reqid: str,
+    email: str,
+    today: str,
+    userid: str | int,
+    module: ModuleType = ModuleType.TTS,
+    domain: str = "",
+    request: Request = None,
+    required_credits: int = 0,
+) -> tuple[int, str, int, int, int]:
     """
-    验证请求的合法性
+    验证请求的合法性并决定本次请求应预扣的积分数。
 
     Args:
         request: FastAPI请求对象（caluma.ai 登录态校验需要读 cookie）
@@ -98,25 +121,31 @@ def validate_request(logger: logging.Logger, real_ip: str, referer: str, reqid: 
         email: 用户邮箱
         today: 当前日期
         domain: 站点域名，传给 UserServer generatecounts
+        required_credits: 预估的本次任务标准积分消耗额（启用积分站点有效）
 
     Returns:
-        tuple[int, str, int, int]: (ret, msg, login, subscript)
-        login 为 0|1；subscript 为 SubscriptionStatus 值，login==0 时恒为 SubscriptionStatus.UNSUBSCRIBED
+        tuple[int, str, int, int, int]: (ret, msg, login, subscript, credits_cost)
+        login 为 0|1；subscript 为 SubscriptionStatus 值，login==0 时恒为 SubscriptionStatus.UNSUBSCRIBED；
+        credits_cost 为本次请求实际需要向 UserServer 预扣的积分数（游客/免费配额/内部调用恒为 0）。
     """
     ret = 0
     msg = "ok"
     login = 0
     subscript = SubscriptionStatus.UNSUBSCRIBED
     first_ip = real_ip.split(',')[0].strip() if real_ip else ""
-    domain = domain.strip() if isinstance(domain, str) else str(domain or "").strip()
+    domain = normalize_domain(domain)
+    required_credits = max(0, int(required_credits or 0))
     if domain not in ALLOWED_DOMAINS:
         ret = RetCode.ERROR
         msg = f'domain is invalid, reqid:{reqid}!'
         logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} refer:{referer}, msg: {msg}')
-        return ret, msg, login, subscript
+        return ret, msg, login, subscript, 0
 
     if domain == "caluma.ai":
         email = email.strip() if isinstance(email, str) else str(email or "").strip()
+        if module == ModuleType.TRANSCRIBE and email == VIDEO_TTS_TRANSCRIBE:
+            return RetCode.OK, RetCode.OK.default_msg, 0, SubscriptionStatus.UNSUBSCRIBED, 0
+
         if email:
             # 传入 email 时先验证登录态，避免未鉴权 email 触发计次或伪造身份
             session, reason = authenticate_request(request, domain, logger=logger)
@@ -125,10 +154,10 @@ def validate_request(logger: logging.Logger, real_ip: str, referer: str, reqid: 
                 ret = RetCode.LOGIN_EXPIRED
                 msg = RetCode.LOGIN_EXPIRED.default_msg
                 logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} reason:{reason}, msg: {msg}, session:{session}')
-                return ret, msg, 0, SubscriptionStatus.UNSUBSCRIBED
+                return ret, msg, 0, SubscriptionStatus.UNSUBSCRIBED, 0
 
             login = 1
-            # 仅 SubscriptionStatus.ACTIVE 算有效订阅；其他状态/查询失败均按未订阅走免费额度
+            remaining_credits = None
             ret_ui, msg_ui, user_info = fetch_userinfo(logger, reqid, email, domain)
             if ret_ui == 0 and isinstance(user_info, dict):
                 try:
@@ -137,20 +166,41 @@ def validate_request(logger: logging.Logger, real_ip: str, referer: str, reqid: 
                     logger.warning(f'reqid:{reqid} email:{email} domain:{domain!r} '
                         f'fetch_userinfo failed ret:{ret_ui} msg:{msg_ui}, user_info:{user_info}')
                     subscript = SubscriptionStatus.UNSUBSCRIBED
+                remaining_credits = extract_remaining_credits(user_info)
             else:
                 logger.warning(
                     f'reqid:{reqid} email:{email} domain:{domain!r} '
                     f'fetch_userinfo failed ret:{ret_ui} msg:{msg_ui}'
                 )
-            if subscript == SubscriptionStatus.ACTIVE:
-                return RetCode.OK, RetCode.OK.default_msg, login, subscript
 
-            # 登录未有效订阅的情况，按登录免费额度校验
+            # 订阅有效期内额度已耗尽（101）：不再回退免费次数，避免“剩0分免费用、剩少量分反而报错”的倒挂
+            if subscript == SubscriptionStatus.LIMIT_EXCEEDED and required_credits > 0:
+                ret = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED
+                msg = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED.default_msg
+                logger.warning(
+                    f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} '
+                    f'subscript:{subscript} required_credits:{required_credits} msg:{msg}'
+                )
+                return ret, msg, login, subscript, 0
+
+            # 订阅有效（1）：纯走订阅积分池，预检余额不足则直接快速拦截
+            if subscript == SubscriptionStatus.ACTIVE:
+                if required_credits > 0 and remaining_credits is not None and remaining_credits < required_credits:
+                    ret = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED
+                    msg = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED.default_msg
+                    logger.warning(
+                        f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} '
+                        f'remaining_credits:{remaining_credits} < required_credits:{required_credits} msg:{msg}'
+                    )
+                    return ret, msg, login, subscript, 0
+                return RetCode.OK, RetCode.OK.default_msg, login, subscript, required_credits
+
+            # 从未订阅（0）或已过期（100）或查询失败：按登录免费额度校验，credits_cost 恒为 0
             day_count, month_count = fetch_generate_counts(logger, reqid, first_ip, email, userid, domain, module)
             logger.debug(f'11 reqid:{reqid} ip:{real_ip} email:{email} domain:{domain} day_count:{day_count} month_count:{month_count}')
             ret, msg = can_use_service(domain, module, True, day_count, month_count)
             if ret == RetCode.OK:
-                return RetCode.OK, msg, login, subscript
+                return RetCode.OK, msg, login, subscript, 0
 
             if subscript == SubscriptionStatus.EXPIRED:
                 # 订阅已过期
@@ -161,20 +211,70 @@ def validate_request(logger: logging.Logger, real_ip: str, referer: str, reqid: 
                 msg = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED.default_msg
 
             logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} reason:{reason}, msg: {msg}, session:{session}')
-            return ret, msg, login, subscript
+            return ret, msg, login, subscript, 0
 
-        # 未传入 email（游客）：按未登录额度校验
+        # 未传入 email（游客）：按未登录额度校验，credits_cost 恒为 0
         day_count, month_count = fetch_generate_counts(logger, reqid, first_ip, "", userid, domain, module)
         logger.debug(f'11 reqid:{reqid} ip:{real_ip} email:{email} domain:{domain} day_count:{day_count} month_count:{month_count}')
         ret, msg = can_use_service(domain, module, False, day_count, month_count)
         if ret != RetCode.OK:
             logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} msg: {msg}')
-        return ret, msg, login, subscript
+        return ret, msg, login, subscript, 0
     else:
         ret = RetCode.ERROR
         msg = f'domain is unsupported, reqid:{reqid}!'
         logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} refer:{referer}, msg: {msg}')
-        return ret, msg, login, subscript
+        return ret, msg, login, subscript, 0
+
+
+def submit_and_dispatch_task(
+    logger: logging.Logger,
+    *,
+    reqid: str,
+    first_ip: str,
+    real_ip: str,
+    email: str,
+    uid: str,
+    domain: str,
+    module: ModuleType,
+    task_cmd: str,
+    task_req: str,
+    credits_cost: int,
+    task_sig,
+    payload: dict,
+) -> tuple[int, str, dict]:
+    """向 UserServer 写入任务记录（含原子预扣）并派发 Celery 任务；若派发失败则立即标记失败触发退分。"""
+    ret, msg, add_detail = post_generate_add_detail(
+        logger, reqid, first_ip, email, uid, domain, real_ip, module,
+        task_cmd=task_cmd, task_req=task_req, credits_cost=credits_cost,
+    )
+    if ret != RetCode.OK:
+        logger.error(
+            f'reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} '
+            f'uid:{uid} email:{email} credits_cost:{credits_cost} '
+            f'post_generate_add failed ret:{ret} msg:{msg}'
+        )
+        return ret, msg, add_detail
+
+    try:
+        dispatch(task_sig, payload)
+    except Exception as exc:
+        err_msg = f'dispatch failed: {exc}'
+        logger.error(
+            f'reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} '
+            f'uid:{uid} email:{email} credits_cost:{credits_cost} {err_msg}'
+        )
+        upd_ret, upd_msg = update_task_status(
+            logger, reqid, domain, TaskStatus.FAILED, payload_msg=err_msg,
+        )
+        if upd_ret != 0:
+            logger.critical(
+                f'reqid:{reqid} domain:{domain} email:{email} credits_cost:{credits_cost} '
+                f'rollback update_task_status after dispatch failure also failed: {upd_msg}'
+            )
+        return RetCode.ERROR, err_msg, add_detail
+
+    return RetCode.OK, RetCode.OK.default_msg, add_detail
 
 def validate_signature(logger: logging.Logger, timestamp, signature, text, datetime, reqid, first_ip, real_ip, userid, email, module: ModuleType = ModuleType.TTS):
     """

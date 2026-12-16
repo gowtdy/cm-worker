@@ -20,6 +20,7 @@ from config.settings import (
     get_quic_client_port,
     get_remote_htmlvideosave_dir,
 )
+from cmwk_common.credits_policy import normalize_domain, resolve_video_settle_credits
 from cmwk_common.module_enum import TaskStatus
 from cmwk_common.userserver_worker import update_task_status
 from utility.socat_rsyc_util import (
@@ -43,6 +44,7 @@ from utility.gpu_util import cuda_error_handler
 
 from html_utility.video_constant import LANGUAGE_MAP
 from html_utility.intent import INTENT_FILENAME, identify_intent
+from html_utility.render import probe_video_duration_s
 from html_utility.create_pipeline import (
     parallel_caption_frames,
     parallel_tts_visual,
@@ -192,7 +194,7 @@ def video_create(payload):
     uid = payload.get('uid', '')
     email = payload.get('email', '')
     task_id = payload.get('task_id', '') or '0'
-    domain = payload.get('domain', '')
+    domain = normalize_domain(payload.get('domain', ''))
     intent_taskid = payload.get('intent_taskid', '')
     content = payload.get('content', '')
     aspect = payload.get('aspect')
@@ -345,14 +347,31 @@ def video_create(payload):
             remote_target_dir = f'{get_remote_htmlvideosave_dir()}/{today}/user{uid}'
             # TODO: 在 enqueue 前完成 htmlvideo 生成，写入 output_path / output_file
 
-            if not output_path or not output_file:
+            if not output_path or not output_file or not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
                 msg = (
-                    f'htmlvideo output missing before sync, task_id:{task_id}, '
-                    f'worker:{WORKER_HOSTNAME}'
+                    f'htmlvideo output missing or empty before sync, task_id:{task_id}, '
+                    f'output_path:{output_path}, worker:{WORKER_HOSTNAME}'
                 )
                 logger.error(msg)
                 update_task_status(logger, task_id, domain, TaskStatus.FAILED, payload_msg=msg)
                 return gen_res_dict(1, msg)
+
+            actual_credits_cost = None
+            try:
+                target_duration_int = int(duration) if duration is not None else None
+            except (TypeError, ValueError):
+                target_duration_int = None
+            actual_duration_s = probe_video_duration_s(output_path, logger=logger)
+            if actual_duration_s is not None:
+                actual_credits_cost = resolve_video_settle_credits(
+                    domain, actual_duration_s, target_duration=target_duration_int,
+                )
+                logger.info(
+                    f'task_id:{task_id} domain:{domain} video_credits_settle '
+                    f'target_duration:{target_duration_int}s actual_duration:{actual_duration_s:.2f}s '
+                    f'actual_credits_cost:{actual_credits_cost}'
+                )
+
             sync_job = SyncJob(
                 source_file=output_path,
                 target_dir=remote_target_dir,
@@ -362,6 +381,7 @@ def video_create(payload):
                 proxies=list(proxies),
                 transport=delivery_transport,
                 domain=domain,
+                actual_credits_cost=actual_credits_cost,
             )
             if not enqueue_delivery_job(logger, sync_job):
                 msg = f'enqueue sync failed, queue full or workers down, task_id:{task_id}, worker:{WORKER_HOSTNAME}'
