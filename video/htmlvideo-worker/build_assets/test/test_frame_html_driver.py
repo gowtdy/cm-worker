@@ -848,7 +848,7 @@ class TextOutAndPrefixCacheTest(unittest.TestCase):
 
     def test_minimal_dispatch_preserves_shared_prefix_and_strips_blueprint_recipes(self):
         self.assertEqual(fh.TEXT_OUT_MAX_TURNS, 1)
-        self.assertEqual(fh.DEFAULT_PREFIX_WARMUP_SECONDS, 5.0)
+        self.assertEqual(fh.DEFAULT_PREFIX_WARMUP_SECONDS, 4.8)
         shared = "## Project inputs\n- Project: /x\n\n## Role\nCARD\n\n## Design contract\nDIR\n"
         full = (
             shared
