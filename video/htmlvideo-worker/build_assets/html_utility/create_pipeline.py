@@ -285,16 +285,13 @@ def _run_packets_and_html(
             extra_costs={"packets": cost_packets, "frame_html": 0.0},
         )
     cost_packets = time.time() - t0
-    logger.info(
-        f"task_id:{task_id} frame packets built, project_dir:{project_dir} "
-        f"cost:{cost_packets:.1f}s"
-    )
-    update_task_status(
+    _report_progress(
         logger,
         task_id,
         domain,
         TaskStatus.VIDEO_FRAME_PACKETED,
-        payload_msg=TaskStatus.VIDEO_FRAME_PACKETED,
+        f"task_id:{task_id} frame packets built, project_dir:{project_dir} "
+        f"cost:{cost_packets:.1f}s",
     )
     t1 = time.time()
     try:
