@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import contextvars
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -62,26 +64,29 @@ def step_init(
     task_id: str = "",
 ) -> StepResult:
     t0 = time.time()
-    ret, msg = init_htmlvideo(
-        logger,
-        project_dir,
-        resolution=resolution,
-        content=content,
-        message=message,
-        aspect=aspect,
-        duration=duration,
-        language=language,
-        audience=audience,
-        angle=angle,
-        summary=summary,
-        customization=customization,
-        notes=notes,
-        style_preset=style_preset,
-        arc=arc,
-        voice=voice,
-        task_id=task_id,
-    )
-    return StepResult(ret=ret, msg=msg, cost=time.time() - t0)
+    try:
+        ret, msg = init_htmlvideo(
+            logger,
+            project_dir,
+            resolution=resolution,
+            content=content,
+            message=message,
+            aspect=aspect,
+            duration=duration,
+            language=language,
+            audience=audience,
+            angle=angle,
+            summary=summary,
+            customization=customization,
+            notes=notes,
+            style_preset=style_preset,
+            arc=arc,
+            voice=voice,
+            task_id=task_id,
+        )
+        return StepResult(ret=ret, msg=msg, cost=time.time() - t0)
+    except Exception as e:
+        return StepResult(ret=1, msg=f"Failed to init htmlvideo: {e}", cost=time.time() - t0)
 
 
 def step_storyboard(logger: Any, project_dir: str) -> StepResult:
@@ -97,16 +102,57 @@ def step_storyboard(logger: Any, project_dir: str) -> StepResult:
         )
 
 
-def _report_progress(logger: Any, task_id: str, domain: str, status, info_msg: str) -> None:
-    """过程态上报不阻塞并行：先打 info，再 daemon 线程更新状态。"""
+_PROGRESS_LOCK = threading.Lock()
+_PROGRESS_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-progress")
+_PENDING_PROGRESS: dict[str, list[Future]] = {}
+_CLOSED_TASKS: OrderedDict[str, None] = OrderedDict()
+_MAX_CLOSED_TASKS = 2048
+
+
+def _submit_with_context(executor: ThreadPoolExecutor, fn, *args, **kwargs) -> Future:
+    ctx = contextvars.copy_context()
+    return executor.submit(ctx.run, fn, *args, **kwargs)
+
+
+def report_progress(logger: Any, task_id: str, domain: str, status, info_msg: str) -> None:
+    """过程态单线程 FIFO 异步上报（继承 ContextVar reqid），且受终态屏障保护不覆盖终态。"""
     logger.info(info_msg)
-    threading.Thread(
-        target=update_task_status,
-        args=(logger, task_id, domain, status),
-        kwargs={"payload_msg": status},
-        daemon=True,
-        name=f"update-status-{task_id}-{status}",
-    ).start()
+    key = str(task_id or "")
+    msg_value = status.value if isinstance(status, TaskStatus) else str(status)
+
+    def _send():
+        with _PROGRESS_LOCK:
+            if key in _CLOSED_TASKS:
+                return
+        update_task_status(logger, task_id, domain, status, payload_msg=msg_value)
+
+    with _PROGRESS_LOCK:
+        if key in _CLOSED_TASKS:
+            return
+        fut = _submit_with_context(_PROGRESS_EXECUTOR, _send)
+        futs = [f for f in _PENDING_PROGRESS.get(key, ()) if not f.done()]
+        futs.append(fut)
+        _PENDING_PROGRESS[key] = futs
+
+
+def finalize_progress(task_id: str, timeout: float = 5.0) -> None:
+    """标记任务进入终态（FAILED / 待投递 COMPLETE），取消未执行的进度上报并等待在途请求结束。"""
+    key = str(task_id or "")
+    with _PROGRESS_LOCK:
+        _CLOSED_TASKS[key] = None
+        while len(_CLOSED_TASKS) > _MAX_CLOSED_TASKS:
+            _CLOSED_TASKS.popitem(last=False)
+        futs = _PENDING_PROGRESS.pop(key, [])
+    for fut in futs:
+        if not fut.cancel():
+            try:
+                fut.result(timeout=timeout)
+            except Exception:
+                pass
+
+
+# 保留内部别名兼容已有引用
+_report_progress = report_progress
 
 
 def _run_tts(
@@ -117,8 +163,11 @@ def _run_tts(
     task_id: str,
 ) -> StepResult:
     t0 = time.time()
-    ret, msg = tts_generate(logger, project_dir, modelcat, modelname, task_id)
-    return StepResult(ret=ret, msg=msg, cost=time.time() - t0)
+    try:
+        ret, msg = tts_generate(logger, project_dir, modelcat, modelname, task_id)
+        return StepResult(ret=ret, msg=msg, cost=time.time() - t0)
+    except Exception as e:
+        return StepResult(ret=1, msg=f"Failed to generate tts: {e}", cost=time.time() - t0)
 
 
 def _run_visual_phase_a(logger: Any, project_dir: str) -> tuple[StepResult, dict[str, str] | None]:
@@ -187,8 +236,8 @@ def parallel_tts_visual(
     TTS failure or ``sync_duration`` failure skips Phase B.
     """
     with ThreadPoolExecutor(max_workers=2) as ex:
-        fut_tts = ex.submit(_run_tts, logger, project_dir, modelcat, modelname, task_id)
-        fut_phase_a = ex.submit(_run_visual_phase_a, logger, project_dir)
+        fut_tts = _submit_with_context(ex, _run_tts, logger, project_dir, modelcat, modelname, task_id)
+        fut_phase_a = _submit_with_context(ex, _run_visual_phase_a, logger, project_dir)
         pending = {fut_tts: "tts", fut_phase_a: "phase_a"}
         tts_res: StepResult | None = None
         phase_a_res: StepResult | None = None
@@ -321,9 +370,9 @@ def parallel_caption_frames(
     domain: str,
 ) -> CaptionFramesResult:
     with ThreadPoolExecutor(max_workers=2) as ex:
-        fut_caption = ex.submit(_run_caption, logger, project_dir, task_id)
-        fut_frames = ex.submit(
-            _run_packets_and_html, logger, project_dir, task_id, domain
+        fut_caption = _submit_with_context(ex, _run_caption, logger, project_dir, task_id)
+        fut_frames = _submit_with_context(
+            ex, _run_packets_and_html, logger, project_dir, task_id, domain
         )
         pending = {fut_caption: "caption", fut_frames: "frames"}
         done: dict[str, StepResult] = {}
