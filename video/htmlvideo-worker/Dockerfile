@@ -10,7 +10,7 @@ RUN mkdir -p /app
 COPY build_assets/ /app/
 
 # 创建 log 目录并设置权限
-RUN mkdir -p /app/log /app/log/claude /app/log/codex /app/log/grok /app/output /app/data
+RUN mkdir -p /app/log /app/log/claude /app/log/codex /app/log/grok /app/output /app/data /app/data/uploads
 
 RUN chmod -R 755 /app
 RUN chmod -R 777 /app/log /app/log/claude /app/log/codex /app/log/grok /app/output /app/data
