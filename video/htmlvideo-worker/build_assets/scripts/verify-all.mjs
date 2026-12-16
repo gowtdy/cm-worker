@@ -42,6 +42,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { KNOWN_FAILURES } from "./known-failures.mjs";
 
@@ -58,6 +59,90 @@ const phase = pi >= 0 && argv[pi + 1] ? argv[pi + 1] : "all";
 if (!["all", "prepare", "verify", "visual"].includes(phase)) {
   console.error(`verify-all.mjs: --phase must be all|prepare|verify|visual (got ${phase})`);
   process.exit(2);
+}
+
+const di = argv.indexOf("--dirty-frames");
+const rawDirtyFrames = di >= 0 && argv[di + 1] ? argv[di + 1].trim() : "";
+const dirtySnapshotFlag = (process.env.HTMLVIDEO_VERIFY_DIRTY_SNAPSHOT || "1").trim().toLowerCase();
+const dirtySnapshotEnabled = !["0", "false", "off", "no"].includes(dirtySnapshotFlag);
+const parsedDirtyFrames = (() => {
+  if (!dirtySnapshotEnabled || !rawDirtyFrames) return [];
+  const nums = rawDirtyFrames
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => Number(s));
+  if (!nums.length || nums.some((n) => !Number.isInteger(n) || n < 0)) return [];
+  return [...new Set(nums)].sort((a, b) => a - b);
+})();
+
+const pad2 = (n) => String(n).padStart(2, "0");
+
+function planDirtySnapshot(atStr) {
+  if (!parsedDirtyFrames.length) return null;
+  const mids = atStr.split(",").map((s) => s.trim()).filter(Boolean);
+  if (mids.length < 2 || parsedDirtyFrames.length >= mids.length) return null;
+  if (parsedDirtyFrames.some((idx) => idx < 0 || idx >= mids.length)) return null;
+  const snapDir = path.join(videodir, "snapshots");
+  if (!fs.existsSync(snapDir)) return null;
+  let existing = [];
+  try {
+    existing = fs.readdirSync(snapDir).filter((f) => /^frame-\d+-at-[\d.]+s\.png$/.test(f));
+  } catch {
+    return null;
+  }
+  const byIdx = new Map();
+  for (const f of existing) {
+    const m = /^frame-(\d+)-at-([\d.]+)s\.png$/.exec(f);
+    if (!m) continue;
+    byIdx.set(Number(m[1]), { file: f, t: Number(m[2]) });
+  }
+  const dirtySet = new Set(parsedDirtyFrames);
+  for (let i = 0; i < mids.length; i++) {
+    if (dirtySet.has(i)) continue;
+    const hit = byIdx.get(i);
+    const expectedT = Number(mids[i]);
+    if (!hit || !Number.isFinite(expectedT) || Math.abs(hit.t - expectedT) > 0.05) {
+      return null;
+    }
+  }
+  return {
+    dirtyIndices: parsedDirtyFrames,
+    dirtyAt: parsedDirtyFrames.map((i) => mids[i]).join(","),
+    totalFrames: mids.length,
+  };
+}
+
+function mergeDirtySnapshots(tmpDir, dirtyIndices) {
+  const snapDir = path.join(videodir, "snapshots");
+  fs.mkdirSync(snapDir, { recursive: true });
+  const captured = fs
+    .readdirSync(tmpDir)
+    .filter((f) => /^frame-\d+-at-[\d.]+s\.png$/.test(f))
+    .sort((a, b) => {
+      const na = Number(/^frame-(\d+)-/.exec(a)[1]);
+      const nb = Number(/^frame-(\d+)-/.exec(b)[1]);
+      return na - nb;
+    });
+  if (captured.length !== dirtyIndices.length) {
+    throw new Error(
+      `dirty snapshot count mismatch: captured ${captured.length}, expected ${dirtyIndices.length}`,
+    );
+  }
+  const existing = fs.readdirSync(snapDir);
+  for (let k = 0; k < dirtyIndices.length; k++) {
+    const globalIdx = dirtyIndices[k];
+    const prefix = `frame-${pad2(globalIdx)}-at-`;
+    for (const old of existing) {
+      if (old.startsWith(prefix) && old.endsWith(".png")) {
+        try { fs.unlinkSync(path.join(snapDir, old)); } catch {}
+      }
+    }
+    const srcName = captured[k];
+    const suffix = srcName.replace(/^frame-\d+-/, "");
+    const dstName = `frame-${pad2(globalIdx)}-${suffix}`;
+    fs.copyFileSync(path.join(tmpDir, srcName), path.join(snapDir, dstName));
+  }
 }
 
 function run(cmd, args, { timeout = 300_000 } = {}) {
@@ -195,14 +280,42 @@ function visualGate() {
   const AT = mp.stdout.trim();
   if (mp.stderr.trim()) console.log("  " + mp.stderr.trim().split("\n").join("\n  "));
   console.log("  AT:", AT);
-  const snap = run("npx", ["hyperframes", "snapshot", videodir, "--at", AT, "--no-end", "--describe", "false"], { timeout: 300_000 });
-  if (snap.error || snap.status !== 0) {
-    console.error(`verify-all: snapshot failed: ${snap.error || combined(snap)}`);
-    return 2;
+  const dirtyPlan = planDirtySnapshot(AT);
+  let usedDirty = false;
+  if (dirtyPlan) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hf-dirty-snap-"));
+    try {
+      console.log(
+        `  incremental dirty snapshot: [${dirtyPlan.dirtyIndices.join(",")}] (${dirtyPlan.dirtyIndices.length}/${dirtyPlan.totalFrames} frames) AT=${dirtyPlan.dirtyAt}`,
+      );
+      const snap = run(
+        "npx",
+        ["hyperframes", "snapshot", videodir, "--at", dirtyPlan.dirtyAt, "--output", tmpDir, "--no-end", "--describe", "false"],
+        { timeout: 300_000 },
+      );
+      if (snap.error || snap.status !== 0) {
+        console.error(`verify-all: snapshot failed: ${snap.error || combined(snap)}`);
+        return 2;
+      }
+      if (snap.stdout) process.stdout.write(snap.stdout);
+      if (snap.stderr) process.stderr.write(snap.stderr);
+      mergeDirtySnapshots(tmpDir, dirtyPlan.dirtyIndices);
+      usedDirty = true;
+    } finally {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+  } else {
+    const snap = run("npx", ["hyperframes", "snapshot", videodir, "--at", AT, "--no-end", "--describe", "false"], { timeout: 300_000 });
+    if (snap.error || snap.status !== 0) {
+      console.error(`verify-all: snapshot failed: ${snap.error || combined(snap)}`);
+      return 2;
+    }
+    if (snap.stdout) process.stdout.write(snap.stdout);
+    if (snap.stderr) process.stderr.write(snap.stderr);
   }
-  if (snap.stdout) process.stdout.write(snap.stdout);
-  if (snap.stderr) process.stderr.write(snap.stderr);
-  const vp = run("python3", ["/app/scripts/verify-pixels.py", "--videodir", videodir], { timeout: 120_000 });
+  const vpArgs = ["/app/scripts/verify-pixels.py", "--videodir", videodir];
+  if (usedDirty) vpArgs.push("--rebuild-contact-sheet");
+  const vp = run("python3", vpArgs, { timeout: 120_000 });
   if (vp.stdout) process.stdout.write(vp.stdout + (vp.stdout.endsWith("\n") ? "" : "\n"));
   if (vp.stderr) process.stderr.write(vp.stderr);
   if (vp.error) {
@@ -275,15 +388,44 @@ async function visualGateAsync(signal) {
   const AT = mp.stdout.trim();
   if (mp.stderr.trim()) out.push("  " + mp.stderr.trim().split("\n").join("\n  ") + "\n");
   out.push(`  AT: ${AT}\n`);
-  const snap = await runAsync("npx", ["hyperframes", "snapshot", videodir, "--at", AT, "--no-end", "--describe", "false"], { timeout: 300_000, signal });
-  if (signal?.aborted) return { status: 2, out, err };
-  if (snap.error || snap.status !== 0) {
-    err.push(`verify-all: snapshot failed: ${snap.error || combined(snap)}\n`);
-    return { status: 2, out, err };
+  const dirtyPlan = planDirtySnapshot(AT);
+  let usedDirty = false;
+  if (dirtyPlan) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hf-dirty-snap-"));
+    try {
+      out.push(
+        `  incremental dirty snapshot: [${dirtyPlan.dirtyIndices.join(",")}] (${dirtyPlan.dirtyIndices.length}/${dirtyPlan.totalFrames} frames) AT=${dirtyPlan.dirtyAt}\n`,
+      );
+      const snap = await runAsync(
+        "npx",
+        ["hyperframes", "snapshot", videodir, "--at", dirtyPlan.dirtyAt, "--output", tmpDir, "--no-end", "--describe", "false"],
+        { timeout: 300_000, signal },
+      );
+      if (signal?.aborted) return { status: 2, out, err };
+      if (snap.error || snap.status !== 0) {
+        err.push(`verify-all: snapshot failed: ${snap.error || combined(snap)}\n`);
+        return { status: 2, out, err };
+      }
+      if (snap.stdout) out.push(snap.stdout);
+      if (snap.stderr) err.push(snap.stderr);
+      mergeDirtySnapshots(tmpDir, dirtyPlan.dirtyIndices);
+      usedDirty = true;
+    } finally {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+  } else {
+    const snap = await runAsync("npx", ["hyperframes", "snapshot", videodir, "--at", AT, "--no-end", "--describe", "false"], { timeout: 300_000, signal });
+    if (signal?.aborted) return { status: 2, out, err };
+    if (snap.error || snap.status !== 0) {
+      err.push(`verify-all: snapshot failed: ${snap.error || combined(snap)}\n`);
+      return { status: 2, out, err };
+    }
+    if (snap.stdout) out.push(snap.stdout);
+    if (snap.stderr) err.push(snap.stderr);
   }
-  if (snap.stdout) out.push(snap.stdout);
-  if (snap.stderr) err.push(snap.stderr);
-  const vp = await runAsync("python3", ["/app/scripts/verify-pixels.py", "--videodir", videodir], { timeout: 120_000, signal });
+  const vpArgs = ["/app/scripts/verify-pixels.py", "--videodir", videodir];
+  if (usedDirty) vpArgs.push("--rebuild-contact-sheet");
+  const vp = await runAsync("python3", vpArgs, { timeout: 120_000, signal });
   if (signal?.aborted) return { status: 2, out, err };
   if (vp.stdout) out.push(vp.stdout + (vp.stdout.endsWith("\n") ? "" : "\n"));
   if (vp.stderr) err.push(vp.stderr);
