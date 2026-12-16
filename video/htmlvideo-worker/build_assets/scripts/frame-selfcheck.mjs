@@ -387,25 +387,78 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
   }
 
   // --- S1-2: abs_zero_xpercent_center ---------------------------------------
-  // `position: absolute; left: 0;` (without `width: 100%` or `right: 0`) paired
-  // with GSAP `xPercent: -50` pins the element center on the left edge (6b083ee7 F2).
+  // `position: absolute; left: 0;` (without `width >= 100%` or `right: 0`) paired
+  // with GSAP `xPercent: -50` on THAT element pins its center on the left edge
+  // (6b083ee7 F2). Exempt wide horizontal-pan tracks (`width: 200%` / `300%`) and
+  // `fromTo(..., { xPercent: 0 }, { xPercent: -50 })` camera pans; bind target
+  // selectors per GSAP call instead of a file-global `hasJsXPercent` flag
+  // (2026-12-16 P0-3, fixes Run 4 F6 double false positive).
   if (hasJsXPercent) {
-    for (const m of allCss.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
-      const sel = m[1].trim();
-      const decls = m[2];
-      if (!/\bposition\s*:\s*absolute\b/i.test(decls)) continue;
-      if (!/\bleft\s*:\s*0(?:px|%|cqw|cqh|em|rem)?\s*(?:;|$)/i.test(decls)) continue;
-      if (/\bwidth\s*:\s*100(?:%|cqw)\b/i.test(decls)) continue;
-      if (/\bright\s*:\s*0\b/i.test(decls)) continue;
-      if (/\binset\s*:/i.test(decls)) continue;
-      const selTokens = [...sel.matchAll(/[#.][A-Za-z_-][A-Za-z0-9_-]*/g)].map((x) => x[0]);
-      if (!selTokens.length) continue;
-      const referencedInJs = selTokens.some((tok) => {
-        const esc = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        return new RegExp(`["'\`][^"'\`]*${esc}(?![A-Za-z0-9_-])[^"'\`]*["'\`]`).test(allJs);
-      });
-      if (referencedInJs) {
-        fail(`\`position: absolute; left: 0\` on "${sel}" combined with GSAP \`xPercent: -50\` pins element center on the left edge — use \`left: 50%; top: 50%\` for centered positioning (abs_zero_xpercent_center)`);
+    const jsCleanForXp = allJs
+      .replace(/\/\*[\s\S]*?\*\//g, " ")
+      .replace(/\/\/[^\n]*/g, " ");
+    const xPercentCenterTargets = [];
+    const callRe = /\b(?:tl|timeline|gsap)\.(to|from|fromTo|set)\s*\(/g;
+    let cmCall;
+    while ((cmCall = callRe.exec(jsCleanForXp)) !== null) {
+      const method = cmCall[1];
+      let depth = 1;
+      let inStr = null;
+      const args = [];
+      let argStart = callRe.lastIndex;
+      for (let i = callRe.lastIndex; i < jsCleanForXp.length && depth > 0; i++) {
+        const ch = jsCleanForXp[i];
+        if (inStr) {
+          if (ch === "\\") { i++; continue; }
+          if (ch === inStr) inStr = null;
+          continue;
+        }
+        if (ch === "'" || ch === '"' || ch === "`") inStr = ch;
+        else if (ch === "(" || ch === "{" || ch === "[") depth++;
+        else if (ch === ")" || ch === "}" || ch === "]") {
+          depth--;
+          if (depth === 0) args.push(jsCleanForXp.slice(argStart, i).trim());
+        } else if (ch === "," && depth === 1) {
+          args.push(jsCleanForXp.slice(argStart, i).trim());
+          argStart = i + 1;
+        }
+      }
+      if (args.length < 2) continue;
+      const xpNeg50 = /\bxPercent\s*:\s*-50(?:\.0+)?(?![.\d])/;
+      const xpZero = /\bxPercent\s*:\s*0(?:\.0+)?(?![.\d])/;
+      let isCenterOffset = false;
+      if (method === "fromTo" && args.length >= 3) {
+        const fromHasNeg50 = xpNeg50.test(args[1]);
+        const toHasNeg50 = xpNeg50.test(args[2]);
+        const fromStartsZero = xpZero.test(args[1]);
+        isCenterOffset = fromHasNeg50 || (toHasNeg50 && !fromStartsZero);
+      } else {
+        isCenterOffset = xpNeg50.test(args[1]);
+      }
+      if (!isCenterOffset) continue;
+      for (const qm of args[0].matchAll(/(["'`])([^"'`$]+)\1/g)) {
+        xPercentCenterTargets.push(qm[2]);
+      }
+    }
+    if (xPercentCenterTargets.length) {
+      for (const m of allCss.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
+        const sel = m[1].trim();
+        const decls = m[2];
+        if (!/\bposition\s*:\s*absolute\b/i.test(decls)) continue;
+        if (!/\bleft\s*:\s*0(?:px|%|cqw|cqh|em|rem)?\s*(?:;|$)/i.test(decls)) continue;
+        if (/\bwidth\s*:\s*(?:100|[1-9]\d{2,})(?:\.\d+)?(?:%|cqw)\b/i.test(decls)) continue;
+        if (/\bright\s*:\s*0\b/i.test(decls)) continue;
+        if (/\binset\s*:/i.test(decls)) continue;
+        const selTokens = [...sel.matchAll(/[#.][A-Za-z_-][A-Za-z0-9_-]*/g)].map((x) => x[0]);
+        if (!selTokens.length) continue;
+        const targetedWithXPercent = selTokens.some((tok) => {
+          const esc = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const tokRe = new RegExp(`(?:^|[^A-Za-z0-9_-])${esc}(?![A-Za-z0-9_-])`);
+          return xPercentCenterTargets.some((tSel) => tokRe.test(tSel));
+        });
+        if (targetedWithXPercent) {
+          fail(`\`position: absolute; left: 0\` on "${sel}" combined with GSAP \`xPercent: -50\` pins element center on the left edge — use \`left: 50%; top: 50%\` for centered positioning (abs_zero_xpercent_center)`);
+        }
       }
     }
   }
@@ -502,19 +555,28 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
       if (c) domClasses.add(c);
     }
   }
+  const reportedMissingSel = new Set();
   const checkStaticSelector = (rawSel, helperName) => {
     if (!rawSel || rawSel.includes("${")) return;
     for (const part of rawSel.split(",")) {
-      const p = part.trim();
+      const p = part.trim().replace(/\[[^\]]*\]/g, "");
       if (!p) continue;
       for (const idM of p.matchAll(/#([A-Za-z_-][A-Za-z0-9_-]*)/g)) {
         if (!domIds.has(idM[1])) {
-          fail(`${helperName} selector "${rawSel}" references missing id "#${idM[1]}" not found in <template> DOM (missing_dom_selector)`);
+          const key = `${helperName}|#${idM[1]}|${rawSel}`;
+          if (!reportedMissingSel.has(key)) {
+            reportedMissingSel.add(key);
+            fail(`${helperName} selector "${rawSel}" references missing id "#${idM[1]}" not found in <template> DOM (missing_dom_selector)`);
+          }
         }
       }
       for (const clsM of p.matchAll(/\.([A-Za-z_-][A-Za-z0-9_-]*)/g)) {
         if (!domClasses.has(clsM[1])) {
-          fail(`${helperName} selector "${rawSel}" references missing class ".${clsM[1]}" not found in <template> DOM (missing_dom_selector)`);
+          const key = `${helperName}|.${clsM[1]}|${rawSel}`;
+          if (!reportedMissingSel.has(key)) {
+            reportedMissingSel.add(key);
+            fail(`${helperName} selector "${rawSel}" references missing class ".${clsM[1]}" not found in <template> DOM (missing_dom_selector)`);
+          }
         }
       }
     }
@@ -548,6 +610,22 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
       const caretIdx = findFirstTagIndex(tm[2]);
       if (textIdx >= 0 && caretIdx >= 0 && caretIdx < textIdx) {
         fail(`__hf.type caret "${tm[2]}" precedes text element "${tm[1]}" in DOM order — place caret after text so the cursor trails on the right (type_caret_before_text)`);
+      }
+    }
+  }
+  // P0-3 (2026-12-16, Run 4 F3 `#t03-wall-empty` vs `.t03-wall-empty`):
+  // Extend static missing_dom_selector checks to all GSAP calls so a swapped
+  // `#id`/`.class` selector never silently no-ops an exit tween and leaves text stuck.
+  {
+    const jsCleanForSel = allJs
+      .replace(/\/\*[\s\S]*?\*\//g, " ")
+      .replace(/\/\/[^\n]*/g, " ");
+    for (const gm of jsCleanForSel.matchAll(/\b(?:tl|timeline|gsap)\.(?:to|from|fromTo|set)\s*\(\s*(["'])([^"'$]+)\1/g)) {
+      checkStaticSelector(gm[2], "GSAP");
+    }
+    for (const gam of jsCleanForSel.matchAll(/\b(?:tl|timeline|gsap)\.(?:to|from|fromTo|set)\s*\(\s*\[([^\]]+)\]/g)) {
+      for (const itemM of gam[1].matchAll(/(["'])([^"'$]+)\1/g)) {
+        checkStaticSelector(itemM[2], "GSAP");
       }
     }
   }
