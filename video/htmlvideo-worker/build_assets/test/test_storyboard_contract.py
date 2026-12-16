@@ -373,6 +373,43 @@ class DurationBudgetAndGateTest(unittest.TestCase):
             saved = f.read()
         self.assertIn("## Frame 7 — Step 7", saved)
 
+    def test_voice_wps_override_and_brief_wiring(self):
+        from unittest import mock
+        from html_utility.init_htmlvideo import create_html_brief
+
+        default60 = sc.compute_pacing_budget(60, "en")
+        self.assertEqual(default60["target_units"], 141)
+
+        slow60 = sc.compute_pacing_budget(60, "en", voice="english|grannny-female")
+        self.assertEqual(slow60["rate"], 1.75)
+        self.assertEqual(slow60["target_units"], 105)
+        self.assertEqual(slow60["min_units"], 92)
+        self.assertEqual(slow60["max_units"], 120)
+        self.assertEqual((slow60["per_frame_min"], slow60["per_frame_max"]), (11, 16))
+
+        # Env override & rollback
+        with mock.patch.dict(os.environ, {sc.VOICE_WPS_ENV: "english|grannny-female=2.0"}):
+            custom60 = sc.compute_pacing_budget(60, "en", voice="english|grannny-female")
+            self.assertEqual(custom60["target_units"], 120)
+        with mock.patch.dict(os.environ, {sc.VOICE_WPS_ENV: "off"}):
+            off60 = sc.compute_pacing_budget(60, "en", voice="english|grannny-female")
+            self.assertEqual(off60["target_units"], 141)
+
+        # BRIEF.md writes voice: and format_pacing_budget_block consumes it
+        d = tempfile.mkdtemp(prefix="sb-voice-brief-")
+        brief = create_html_brief(
+            d, "Msg", "portrait", 60, "en", "Devs", "Angle", "Summary", "", "",
+            style_preset="code-editorial", voice="english|grannny-female",
+        )
+        self.assertIn("voice: english|grannny-female", brief)
+        block = sc.format_pacing_budget_block(brief)
+        self.assertIn("92–120 words", block)
+        self.assertIn("~105 words", block)
+
+        # Thinking anti-word-counting discipline in text-out footer
+        footer = sc._prompt_footer(text_out=True)
+        self.assertIn("NEVER count or number individual words", footer)
+
 
 if __name__ == "__main__":
     unittest.main()

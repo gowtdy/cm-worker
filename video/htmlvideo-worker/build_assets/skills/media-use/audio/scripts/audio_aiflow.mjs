@@ -76,8 +76,9 @@ const r3 = (x) => Number(x.toFixed(3));
 // model per subprocess, so firing every line at once multiplies that cost by
 // the line count. mapWithConcurrency caps how many run at once — still
 // parallel, just bounded.
-// 并发先调整为1观察
-const ttsConcurrency = Math.max(1, Number(process.env.HYPERFRAMES_TTS_CONCURRENCY) || 1);
+// Caluma TTS + transcribe 均为远程无状态 HTTP 调用（HMAC 按 text+tstamp 签名，落盘按 line.id 隔离）；
+// 默认并发温和设为 2（9 句约 ~57s，兼顾网关平稳与削减关键路径空等），可通过 HYPERFRAMES_TTS_CONCURRENCY 覆盖。
+const ttsConcurrency = Math.max(1, Number(process.env.HYPERFRAMES_TTS_CONCURRENCY) || 2);
 
 const hyperframesDir = resolve(flag("hyperframes", "."));
 // Project dir basename (e.g. /app/videos/fourth-video → fourth-video).

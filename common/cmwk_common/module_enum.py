@@ -1,4 +1,6 @@
-from enum import Enum
+import datetime
+from enum import Enum, IntEnum
+from typing import Optional
 
 
 class AuthEnum(Enum):
@@ -13,6 +15,33 @@ class UserEnum(Enum):
     AIVOICELAB_USER = "aivoice_user"
     TIKTOKVOICE_USER = "tiktokvoice_user"
     CALUMA_USER = "caluma_user"
+
+
+class SubscriptionStatus(IntEnum):
+    """用户订阅状态（对应 UserServer user_subscript）"""
+    UNSUBSCRIBED = 0      # 未订阅（usable_lastday 为空）
+    ACTIVE = 1            # 订阅有效（usable_lastday >= 今天）
+    EXPIRED = 100         # 订阅已过期（usable_lastday 早于今天）
+    LIMIT_EXCEEDED = 101  # 有效期内，额度已用完
+
+    @classmethod
+    def resolve(
+        cls,
+        lastday: Optional[datetime.date],
+        total_credits: Optional[int] = None,
+        used_credits: Optional[int] = None,
+        current_date: Optional[datetime.date] = None,
+    ) -> "SubscriptionStatus":
+        """根据有效期与额度计算用户订阅状态。"""
+        if lastday is None:
+            return cls.UNSUBSCRIBED
+        if current_date is None:
+            current_date = datetime.datetime.now().date()
+        if lastday < current_date:
+            return cls.EXPIRED
+        if total_credits is not None and total_credits > 0 and (used_credits or 0) >= total_credits:
+            return cls.LIMIT_EXCEEDED
+        return cls.ACTIVE
 
 
 class ToolType(Enum):
@@ -39,6 +68,25 @@ class TaskStatus(Enum):
     VIDEO_FRAMED_HTML = "video_framed_html"
     VIDEO_VERIFIED = "video_verified"
     VIDEO_RENDERED = "video_rendered"
+
+
+class CreditStatus(Enum):
+    """定义生成任务的积分扣退状态"""
+    NONE = "none"                        # 免费或非积分任务
+    DEDUCTED = "deducted"                # 已预扣，任务执行中
+    SETTLED = "settled"                  # 任务完成，已正式核销
+    REFUNDED = "refunded"                # 任务失败/超时，已退还积分
+    REFUND_SKIPPED = "refund_skipped"    # 跨过期重订周期，不退回新周期额度
+
+
+class CreditChangeType(Enum):
+    """定义积分流水变动类型"""
+    TASK_DEDUCT = "task_deduct"          # 生成任务预扣
+    TASK_REFUND = "task_refund"          # 生成任务失败/超时全额退还
+    TASK_SETTLE_DIFF = "task_settle_diff"  # 生成任务完成差额退还
+    SUB_GRANT = "sub_grant"              # 有效期内续订累加发放
+    SUB_RESET_GRANT = "sub_reset_grant"  # 首订或过期重订重置发放
+    MANUAL_ADJUST = "manual_adjust"      # 人工调账
 
 class ModuleType(Enum):
     """定义系统支持的模块类型"""

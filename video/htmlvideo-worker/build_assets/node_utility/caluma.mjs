@@ -38,18 +38,53 @@ export function buildGenAudioBody({ text, voiceId, lang, userid = config.tts.use
   };
 }
 
+const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+
+async function fetchWithTransientRetry(fetchImpl, url, init, deps = {}) {
+  const sleep =
+    deps.sleep ??
+    ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const maxRetries = deps.retries ?? 1;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetchImpl(url, init);
+      if (attempt < maxRetries && RETRYABLE_HTTP_STATUSES.has(res.status)) {
+        const delayMs = deps.retryDelayMs ?? 600 + Math.floor(Math.random() * 400);
+        await sleep(delayMs);
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries) {
+        const delayMs = deps.retryDelayMs ?? 600 + Math.floor(Math.random() * 400);
+        await sleep(delayMs);
+        continue;
+      }
+      throw lastErr;
+    }
+  }
+  throw lastErr ?? new Error("fetchWithTransientRetry: exhausted");
+}
+
 /** POST /api/genaudio; throws on HTTP or ret !== 0. */
 export async function calumaTtsJson(body, deps = {}) {
   const fetchImpl = deps.fetch ?? fetch;
   const url = `${config["mainserver-address"]}${config.ttsMethod}`;
-  const res = await fetchImpl(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Referer: "caluma.ai",
+  const res = await fetchWithTransientRetry(
+    fetchImpl,
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Referer: "caluma.ai",
+      },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
-  });
+    deps,
+  );
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
     throw new Error(
@@ -97,14 +132,19 @@ export function buildTranscribeBody({ upurl, language = "en", userid = config.tr
 export async function calumaTranscribeJson(body, deps = {}) {
   const fetchImpl = deps.fetch ?? fetch;
   const url = `${config["mainserver-address"]}${config.transcribeMethod}`;
-  const res = await fetchImpl(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Referer: "caluma.ai",
+  const res = await fetchWithTransientRetry(
+    fetchImpl,
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Referer: "caluma.ai",
+      },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
-  });
+    deps,
+  );
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
     throw new Error(

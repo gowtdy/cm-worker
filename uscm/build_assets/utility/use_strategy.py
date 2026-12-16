@@ -1,13 +1,66 @@
+from dataclasses import dataclass
+from typing import Optional
+
 from cmwk_common.module_enum import ModuleType
+from cmwk_common.ret_code import RetCode
+
+
+@dataclass(frozen=True)
+class QuotaRule:
+    day_limit: Optional[int]
+    month_limit: Optional[int]
+    ret_code: RetCode
+    msg: Optional[str] = None
+
+    @property
+    def message(self) -> str:
+        return self.msg if self.msg is not None else self.ret_code.default_msg
+
+    def is_exceeded(self, day_count: int, month_count: int) -> bool:
+        if self.day_limit is not None and day_count >= self.day_limit:
+            return True
+        if self.month_limit is not None and month_count >= self.month_limit:
+            return True
+        return False
+
+
+@dataclass(frozen=True)
+class ModuleQuotaPolicy:
+    logged_in: QuotaRule
+    guest: QuotaRule
+
+    def get_rule(self, is_login: bool) -> QuotaRule:
+        return self.logged_in if is_login else self.guest
+
+
+# caluma.ai 各模块使用配额策略
+CALUMA_QUOTA_RULES: dict[ModuleType, ModuleQuotaPolicy] = {
+    ModuleType.TTS: ModuleQuotaPolicy(
+        logged_in=QuotaRule(day_limit=5, month_limit=10, ret_code=RetCode.FREE_LIMIT_EXCEEDED),
+        guest=QuotaRule(day_limit=4, month_limit=8, ret_code=RetCode.LOGIN_REQUIRED),
+    ),
+    ModuleType.SOUND: ModuleQuotaPolicy(
+        logged_in=QuotaRule(day_limit=5, month_limit=10, ret_code=RetCode.FREE_LIMIT_EXCEEDED),
+        guest=QuotaRule(day_limit=4, month_limit=8, ret_code=RetCode.LOGIN_REQUIRED),
+    ),
+    ModuleType.VIDEO_INTENT: ModuleQuotaPolicy(
+        logged_in=QuotaRule(day_limit=2, month_limit=4, ret_code=RetCode.FREE_LIMIT_EXCEEDED),
+        guest=QuotaRule(day_limit=1, month_limit=3, ret_code=RetCode.LOGIN_REQUIRED),
+    ),
+    ModuleType.VIDEO_CREATE: ModuleQuotaPolicy(
+        logged_in=QuotaRule(day_limit=1, month_limit=2, ret_code=RetCode.FREE_LIMIT_EXCEEDED),
+        # 视频生成必须登录
+        guest=QuotaRule(day_limit=0, month_limit=0, ret_code=RetCode.LOGIN_REQUIRED),
+    ),
+}
+
 
 def can_use_service(domain: str, generate_module: ModuleType, is_login: bool, day_count: int, month_count: int) -> tuple[int, str]:
-    ret = 0
-    msg = 'ok'
     if domain == "caluma.ai":
-        ret, msg = caluma_use_strategy(generate_module, is_login, day_count, month_count)
-    else:
-        pass # todo 其他域名的限制
-    return ret, msg
+        return caluma_use_strategy(generate_module, is_login, day_count, month_count)
+    # todo 其他域名的限制
+    return RetCode.OK, RetCode.OK.default_msg
+
 
 def caluma_use_strategy(generate_module: ModuleType, is_login: bool, day_count: int, month_count: int) -> tuple[int, str]:
     """
@@ -18,64 +71,14 @@ def caluma_use_strategy(generate_module: ModuleType, is_login: bool, day_count: 
         day_count: 当天生成次数
         month_count: 当月生成次数
     Returns:
-        tuple[int, str]: (错误码, 错误信息)。错误码为0表示验证通过, 1表示需要登录, 2表示需要订阅(免费次数超出限制)
+        tuple[int, str]: (错误码, 错误信息)，错误码定义见 RetCode
     """
-    ret = 0
-    msg = 'ok'
-    if generate_module == ModuleType.TTS:
-        if is_login:
-            # 当用户登录时，当月最多免费生成10次，当天最多免费生成5次
-            if day_count >= 5 or month_count >= 10:
-                ret = 2
-                msg = 'Free usage limit exceeded, please upgrade to a paid plan!'
-                return ret, msg
-        else:
-            # 当未登录时，当月最多免费生成8次，当天最多免费生成4次  
-            if day_count >= 4 or month_count >= 8:
-                ret = 1
-                msg = 'Please login to continue!'
-                return ret, msg
-    elif generate_module == ModuleType.SOUND:
-        if is_login:
-            # 当用户登录时，当月最多免费生成10次，当天最多免费生成5次
-            if day_count >= 5 or month_count >= 12:
-                ret = 2
-                msg = 'Free usage limit exceeded, please upgrade to a paid plan!'
-                return ret, msg
-        else:
-            # 当未登录时，当月最多免费生成8次，当天最多免费生成4次  
-            if day_count >= 4 or month_count >= 8:
-                ret = 1
-                msg = 'Please login to continue!'
-                return ret, msg
-    elif generate_module == ModuleType.VIDEO_INTENT:
-        # todo 
-        if is_login:
-            # 当用户登录时，当月最多免费生成10次，当天最多免费生成5次
-            if day_count >= 5 or month_count >= 10:
-                ret = 2
-                msg = 'Free usage limit exceeded, please upgrade to a paid plan!'
-                return ret, msg
-        else:
-            # 当未登录时，当月最多免费生成8次，当天最多免费生成4次  
-            if day_count >= 4 or month_count >= 8:
-                ret = 1
-                msg = 'Please login to continue!'
-                return ret, msg
-    elif generate_module == ModuleType.VIDEO_CREATE:
-        # todo 
-        if is_login:
-            # 当用户登录时，当月最多免费生成10次，当天最多免费生成5次
-            if day_count >= 5 or month_count >= 10:
-                ret = 2
-                msg = 'Free usage limit exceeded, please upgrade to a paid plan!'
-                return ret, msg
-        else:
-            # 当未登录时，当月最多免费生成8次，当天最多免费生成4次  
-            if day_count >= 4 or month_count >= 8:
-                ret = 1
-                msg = 'Please login to continue!'
-                return ret, msg
-    else:
-        pass # todo 其他模块的限制
-    return ret, msg
+    policy = CALUMA_QUOTA_RULES.get(generate_module)
+    if policy is None:
+        return RetCode.OK, RetCode.OK.default_msg
+
+    rule = policy.get_rule(is_login)
+    if rule.is_exceeded(day_count, month_count):
+        return rule.ret_code, rule.message
+
+    return RetCode.OK, RetCode.OK.default_msg

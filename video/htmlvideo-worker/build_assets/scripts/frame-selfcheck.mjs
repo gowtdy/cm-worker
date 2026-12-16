@@ -354,7 +354,7 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
     }
     const hiddenFromTargets = new Set();
     for (const [targetArg, fromArg] of ftCalls) {
-      if (/\b(?:autoAlpha|opacity)\s*:\s*0(?:\.0+)?\b/.test(fromArg)) {
+      if (/\b(?:autoAlpha|opacity)\s*:\s*0(?:\.0+)?(?![.\d])/.test(fromArg)) {
         hiddenFromTargets.add(targetArg.trim());
       }
     }
@@ -364,8 +364,9 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
         /^0(?:\.0+)?$/.test(pos)
         || /^["'](?:0|scene1)["']$/.test(pos);
       const fromVisible = /\b(?:autoAlpha|opacity)\s*:\s*(?:0?\.[1-9]\d*|1(?:\.0+)?)\b/.test(fromArg);
-      const toHidden = /\b(?:autoAlpha|opacity)\s*:\s*0(?:\.0+)?\b/.test(toArg);
-      const isCleanExit = fromVisible && toHidden && !hiddenFromTargets.has(targetArg.trim());
+      const fromFullOpacity = /\b(?:autoAlpha|opacity)\s*:\s*1(?:\.0+)?(?![.\d])/.test(fromArg);
+      const toHidden = /\b(?:autoAlpha|opacity)\s*:\s*0(?:\.0+)?(?![.\d])/.test(toArg);
+      const isCleanExit = fromFullOpacity && toHidden && !hiddenFromTargets.has(targetArg.trim());
       const fromDecorLeak = /\btextDecoration(?:Line)?\s*:\s*["'][^"']*line-through[^"']*["']/i.test(fromArg);
       const hasNoImm = /\bimmediateRender\s*:\s*false\b/.test(fromArg) || /\bimmediateRender\s*:\s*false\b/.test(toArg);
       if (!isZeroPos && ((fromVisible && !isCleanExit) || fromDecorLeak) && !hasNoImm) {
@@ -676,6 +677,436 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
       }
     }
   }
+
+  // --- P1-1 (6b0ad9c1 F1): uncentered_left_50_element ------------------------
+  // Catch absolute-positioned elements placed at `left: 50%` that are clearly
+  // intended to be centered (either width > 50cqw/vw/% so 50%+width overflows
+  // the canvas right edge, or selector carries explicit centering semantics
+  // like center/middle/focal/modal) yet omit both CSS `-50%` translate/margin
+  // and GSAP `xPercent: -50`. Legitimate right-half split columns (e.g.
+  // `.right-col { left: 50%; width: 42cqw }`) and thin center seams (<=4px)
+  // are exempt.
+  {
+    const xPercentCenteredSels = new Set();
+    for (const jm of allJs.matchAll(/\b(?:tl|timeline|gsap)\.(?:set|from|to|fromTo)\s*\(\s*(["'])((?:(?!\1).)+)\1\s*,\s*\{([^}]*)\}/g)) {
+      if (!/\bxPercent\s*:\s*-50\b/.test(jm[3])) continue;
+      for (const part of jm[2].split(",")) {
+        const s = part.trim();
+        if (s) xPercentCenteredSels.add(s);
+      }
+    }
+    // Bridge `#id` <-> `.class` on the same element (e.g. CSS `.f2-frame` centered via `gsap.set("#f2-frame", { xPercent: -50 })`)
+    const bodyOnlyForAlias = tplHtml
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+    const selAliases = new Map();
+    const addAlias = (a, b) => {
+      if (!selAliases.has(a)) selAliases.set(a, new Set());
+      selAliases.get(a).add(b);
+    };
+    for (const tm of bodyOnlyForAlias.matchAll(/<[a-zA-Z][a-zA-Z0-9-]*\b([^>]*)>/g)) {
+      const idM = /\bid\s*=\s*["']([^"']+)["']/i.exec(tm[1]);
+      const clM = /\bclass\s*=\s*["']([^"']+)["']/i.exec(tm[1]);
+      if (!idM || !clM) continue;
+      const idSel = `#${idM[1].trim()}`;
+      for (const c of clM[1].trim().split(/\s+/).filter(Boolean)) {
+        const clSel = `.${c}`;
+        addAlias(idSel, clSel);
+        addAlias(clSel, idSel);
+      }
+    }
+    const isJsCentered = (sel) => {
+      if (xPercentCenteredSels.has(sel)) return true;
+      const al = selAliases.get(sel);
+      if (!al) return false;
+      for (const other of al) {
+        if (xPercentCenteredSels.has(other)) return true;
+      }
+      return false;
+    };
+    const CENTER_NAME_RE = /(?:^|[-_#.])(center|centered|middle|focal|modal)(?:$|[-_])/i;
+    for (const cm of allCss.matchAll(/([#.][A-Za-z_-][A-Za-z0-9_-]*)\s*\{([^{}]+)\}/g)) {
+      const sel = cm[1].trim();
+      const body = cm[2];
+      if (!/\bposition\s*:\s*absolute\b/i.test(body)) continue;
+      if (!/\bleft\s*:\s*50%\s*(?:;|$)/i.test(body)) continue;
+      const thinPx = /\bwidth\s*:\s*([0-9]+(?:\.[0-9]+)?)px\b/i.exec(body);
+      if (thinPx && parseFloat(thinPx[1]) <= 4) continue;
+      const relWidth = /\bwidth\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:cqw|%|vw)\b/i.exec(body);
+      const overflowsRight = relWidth ? parseFloat(relWidth[1]) > 50 : false;
+      const namedCenter = CENTER_NAME_RE.test(sel);
+      if (!overflowsRight && !namedCenter) continue;
+      const hasCssCenter =
+        /\btransform\s*:[^;]*translate(?:X|3d)?\s*\(\s*-50%/i.test(body) ||
+        /\bmargin-left\s*:\s*-/i.test(body);
+      const hasJsCenter = isJsCentered(sel);
+      if (!hasCssCenter && !hasJsCenter) {
+        fail(`"${sel}" has \`position: absolute; left: 50%\` without horizontal centering (\`xPercent: -50\` or CSS \`translate(-50%)\`) — add \`tl.set("${sel}", { xPercent: -50, yPercent: -50 }, 0)\` (uncentered_left_50_element)`);
+      }
+    }
+  }
+
+  // --- P1-1 (6b0ad9c1 F1): aria_hidden_on_content_container ------------------
+  // Putting `aria-hidden="true"` on a large focal card / content container
+  // hides it from `hyperframes check` overlap detection (allowing sibling pills
+  // to collide with the hero card unnoticed).
+  {
+    const wideCssSels = new Set();
+    for (const cm of allCss.matchAll(/([#.][A-Za-z_-][A-Za-z0-9_-]*)\s*\{([^{}]+)\}/g)) {
+      const wm = /\bwidth\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:cqw|%|vw)\b/i.exec(cm[2]);
+      if (wm && parseFloat(wm[1]) >= 25) wideCssSels.add(cm[1].trim());
+    }
+    const bodyMarkup = tplHtml
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+    const ariaRe = /<([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*\baria-hidden\s*=\s*["']true["'][^>]*)>/gi;
+    for (const am of bodyMarkup.matchAll(ariaRe)) {
+      const tag = am[1].toLowerCase();
+      const attrs = am[2];
+      if (tag === "svg" || tag === "path" || tag === "g" || tag === "span" || tag === "img") continue;
+      if (/\bdata-skeleton\s*=\s*["']stage["']/i.test(attrs)) continue;
+      const clsMatch = /\bclass\s*=\s*["']([^"']*)["']/i.exec(attrs);
+      const idMatch = /\bid\s*=\s*["']([^"']*)["']/i.exec(attrs);
+      const classes = clsMatch ? clsMatch[1].trim().split(/\s+/).filter(Boolean) : [];
+      if (classes.includes("bg")) continue;
+      const isWide =
+        (idMatch && wideCssSels.has(`#${idMatch[1]}`)) ||
+        classes.some((c) => wideCssSels.has(`.${c}`));
+      if (!isWide) continue;
+      // Extract inner slice up to matching closing tag to check for child elements
+      const start = am.index + am[0].length;
+      const innerRe = new RegExp(`<(\\/?)${tag}\\b[^>]*>`, "gi");
+      innerRe.lastIndex = start;
+      let depth = 1;
+      let end = bodyMarkup.length;
+      for (let im = innerRe.exec(bodyMarkup); im; im = innerRe.exec(bodyMarkup)) {
+        depth += im[1] ? -1 : 1;
+        if (depth === 0) { end = im.index; break; }
+      }
+      const inner = bodyMarkup.slice(start, end);
+      const childCount = (inner.match(/<[a-zA-Z][a-zA-Z0-9-]*\b/g) || []).length;
+      const visibleText = inner.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      if (childCount >= 2 || visibleText.length >= 2) {
+        const label = idMatch ? `#${idMatch[1]}` : (classes[0] ? `.${classes[0]}` : `<${tag}>`);
+        fail(`content container "${label}" (>=25cqw) has \`aria-hidden="true"\`, which blinds layout overlap checks — remove \`aria-hidden="true"\` from focal/content cards (aria_hidden_on_content_container)`);
+      }
+    }
+  }
+
+  // --- P1-1 (6b0ad9c1 F4 + 6b0d1517 F3/F6): shared_stage_script_mutation -----
+  // Shared-stage rail slots are pixel-locked and pre-stamped per frame by
+  // `frame-packets`. Trigger whenever the frame hosts `.hf-stage-lockup` /
+  // `data-stage-layout` OR `data-skeleton="stage"` (guards against text_out
+  // workers stripping `data-skeleton="stage"` as in 6b0d1517 F3/F6).
+  if (/(?:\bdata-skeleton\s*=\s*["']stage["']|\bhf-stage-lockup\b|\bdata-stage-layout\s*=)/i.test(tplHtml)) {
+    const STAGE_TARGET_RE = /(?:\.hf-stage-(?:lockup|slot|slots|title|dot|check|warn|label)\b|\[data-slot-index\b|\[data-skeleton\b)/;
+    for (const b of inlineScripts) {
+      const clean = stripJsComments(stripRuntime(b[1]));
+      for (const gm of clean.matchAll(/\b(?:tl|timeline|gsap)\.(?:set|to|from|fromTo)\s*\(\s*(["'])((?:(?!\1).)+)\1/g)) {
+        if (STAGE_TARGET_RE.test(gm[2])) {
+          fail(`script mutates locked shared-stage selector "${gm[2]}" — \`.hf-stage-lockup\` slots are pre-stamped by frame-packets and must remain untouched (shared_stage_script_mutation)`);
+        }
+      }
+      for (const dm of clean.matchAll(/querySelector(?:All)?\s*\(\s*(["'])((?:(?!\1).)+)\1\s*\)[^\n;]*(?:\.setAttribute\b|\.dataset\b|\.classList\b)/g)) {
+        if (STAGE_TARGET_RE.test(dm[2])) {
+          fail(`script mutates locked shared-stage DOM "${dm[2]}" — \`.hf-stage-lockup\` slots are pre-stamped by frame-packets and must remain untouched (shared_stage_script_mutation)`);
+        }
+      }
+    }
+  }
+
+  // --- P1-1 (6b0d1517 F9): fromto_immediate_render_false_unhidden ------------
+  // Using `tl.fromTo(sel, { autoAlpha: 0 }, { ..., immediateRender: false }, t)`
+  // at t > 0.15s without hiding `sel` at t=0 (via CSS opacity:0/visibility:hidden
+  // or `tl.set`/`gsap.set`) leaves `sel` visibly exposed before `t`, then snaps
+  // it to 0 and pops it in a second time.
+  {
+    const labelTimes = new Map();
+    for (const lm of allJs.matchAll(/\b(?:tl|timeline)\.addLabel\s*\(\s*["']([^"']+)["']\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)/g)) {
+      labelTimes.set(lm[1], parseFloat(lm[2]));
+    }
+    const resolvePos = (raw) => {
+      if (!raw) return null;
+      const t = raw.trim();
+      if (/^[0-9]+(?:\.[0-9]+)?$/.test(t)) return parseFloat(t);
+      const qm = /^["']([^"']+)["']$/.exec(t);
+      if (qm && labelTimes.has(qm[1])) return labelTimes.get(qm[1]);
+      return null;
+    };
+    const isHiddenInCss = (sel) => {
+      const tokens = sel.match(/[#.][A-Za-z_-][A-Za-z0-9_-]*/g) || [];
+      const tail = tokens.length ? tokens[tokens.length - 1] : sel.trim();
+      if (!tail) return false;
+      const esc = tail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`(?:^|[,\\s])${esc}(?=[\\s,{:+~>]|$)[^{]*\\{([^{}]+)\\}`, "g");
+      for (const cm of allCss.matchAll(re)) {
+        if (/\bopacity\s*:\s*0(?![.\d])|\bvisibility\s*:\s*hidden\b/i.test(cm[1])) return true;
+      }
+      return false;
+    };
+    const isHiddenAtZeroInJs = (sel) => {
+      const tokens = sel.match(/[#.][A-Za-z_-][A-Za-z0-9_-]*/g) || [];
+      const candidates = new Set([sel.trim()]);
+      if (tokens.length) candidates.add(tokens[tokens.length - 1]);
+      const matchesCandidates = (targetList) => {
+        for (const raw of targetList) {
+          const parts = raw.split(",").map((s) => s.trim());
+          for (const cand of candidates) {
+            if (parts.some((p) => p === cand || p.endsWith(" " + cand))) return true;
+          }
+        }
+        return false;
+      };
+      // Match single-string target: tl.set("#a, #b", { autoAlpha: 0 }, 0)
+      for (const sm of allJs.matchAll(/\b(?:tl|timeline|gsap)\.set\s*\(\s*(["'`])((?:(?!\1).)+)\1\s*,\s*\{([^{}]+)\}(?:\s*,\s*([^)]+))?\)/g)) {
+        const setVars = sm[3];
+        const setPos = sm[4] ? resolvePos(sm[4]) : 0;
+        if (setPos !== null && setPos > 0.05) continue;
+        if (!/\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(setVars)) continue;
+        if (matchesCandidates([sm[2]])) return true;
+      }
+      // Match array target: tl.set(["#a", "#b"], { autoAlpha: 0 }, 0) (6b0fc5df F7#2)
+      for (const sm of allJs.matchAll(/\b(?:tl|timeline|gsap)\.set\s*\(\s*\[([^\]]+)\]\s*,\s*\{([^{}]+)\}(?:\s*,\s*([^)]+))?\)/g)) {
+        const setVars = sm[2];
+        const setPos = sm[3] ? resolvePos(sm[3]) : 0;
+        if (setPos !== null && setPos > 0.05) continue;
+        if (!/\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(setVars)) continue;
+        const items = [];
+        for (const qm of sm[1].matchAll(/(["'`])((?:(?!\1).)+)\1/g)) items.push(qm[2]);
+        if (matchesCandidates(items)) return true;
+      }
+      return false;
+    };
+    for (const fm of allJs.matchAll(/\b(?:tl|timeline)\.fromTo\s*\(\s*(["'`])((?:(?!\1).)+)\1\s*,\s*\{([^{}]+)\}\s*,\s*\{([^{}]+)\}\s*,\s*([^)]+)\)/g)) {
+      const target = fm[2].trim();
+      const fromVars = fm[3];
+      const toVars = fm[4];
+      const posVal = resolvePos(fm[5]);
+      if (posVal === null || posVal <= 0.15) continue;
+      if (!/\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(fromVars)) continue;
+      if (!/\bimmediateRender\s*:\s*false\b/.test(toVars)) continue;
+      if (!isHiddenInCss(target) && !isHiddenAtZeroInJs(target)) {
+        fail(`\`tl.fromTo("${target}", { autoAlpha/opacity: 0 }, { immediateRender: false }, ${posVal})\` has no initial hide at t=0 — element will flash visibly before ${posVal}s then vanish and re-pop; remove \`immediateRender: false\` or add \`tl.set("${target}", { autoAlpha: 0 }, 0)\` (fromto_immediate_render_false_unhidden)`);
+      }
+    }
+  }
+
+  // --- P1-1 (6b0d1517 F5): candy_text_on_light_surface -----------------------
+  // Design contract forbids candy-colored foreground text on white/cream
+  // surfaces; candy tokens belong on pill/badge/bar backgrounds with dark ink.
+  {
+    const CANDY_HEXES = new Set([
+      "#E85D4E", "#F2D160", "#C4D94E", "#A8E6CF",
+      "#F5B895", "#C5B5E0", "#8BB4F7", "#A06CE8",
+    ]);
+    for (const cm of allCss.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
+      const sel = cm[1].trim();
+      const body = cm[2];
+      if (!sel || sel.startsWith("@")) continue;
+      const hasDarkBg = /\bbackground(?:-color)?\s*:[^;]*(?:#1A1A1A|#1E1E1E|#000(?:000)?|#111(?:111)?|#222(?:222)?)/i.test(body);
+      if (hasDarkBg) continue;
+      for (const colM of body.matchAll(/(?:^|;)\s*color\s*:\s*(#[0-9a-fA-F]{6})\b/gi)) {
+        const hex = colM[1].toUpperCase();
+        if (CANDY_HEXES.has(hex)) {
+          fail(`"${sel}" sets candy foreground text \`color: ${hex}\` on a light surface — use dark ink \`#1A1A1A\` for text (candy hexes are for pill/badge fills only) (candy_text_on_light_surface)`);
+        }
+      }
+    }
+  }
+
+  // --- P1-1 (6b0d1517 F7) + P1-3 (6b0edeb0 F9): empty_card_dead_window & card_morph_empty_gap
+  // Catch cards/panels/CTAs that appear completely empty while all child labels/rows remain hidden:
+  //   - opening containers (tCard < 1.0s): > 1.8s dead window (`empty_card_dead_window`)
+  //   - mid-frame swap/morph containers (tCard >= 1.0s): > 0.25s empty gap (`card_morph_empty_gap`)
+  {
+    const bodyMarkup = tplHtml
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+    const labelTimes = new Map();
+    for (const lm of allJs.matchAll(/\b(?:tl|timeline)\.addLabel\s*\(\s*["']([^"']+)["']\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)/g)) {
+      labelTimes.set(lm[1], parseFloat(lm[2]));
+    }
+    const resolvePos = (raw) => {
+      if (!raw) return null;
+      const t = raw.trim();
+      if (/^[0-9]+(?:\.[0-9]+)?$/.test(t)) return parseFloat(t);
+      const qm = /^["']([^"']+)["']$/.exec(t);
+      if (qm && labelTimes.has(qm[1])) return labelTimes.get(qm[1]);
+      return null;
+    };
+    const normSelTok = (raw) =>
+      String(raw ?? "")
+        .trim()
+        .replace(/\[id\s*=\s*["']([^"']+)["']\]/gi, "#$1")
+        .replace(/\[class~?\s*=\s*["']([^"']+)["']\]/gi, ".$1");
+    // Resolve JS DOM variable bindings (getElementById / getElementsByClassName / querySelector*)
+    const varToSels = new Map();
+    for (const vm of allJs.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:Array\.from\s*\(\s*)?document\.getElementById\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+      varToSels.set(vm[1], [`#${vm[2].trim()}`]);
+    }
+    for (const vm of allJs.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:Array\.from\s*\(\s*|\[\s*\.\.\.)?document\.getElementsByClassName\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+      varToSels.set(vm[1], [`.${vm[2].trim()}`]);
+    }
+    for (const vm of allJs.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:Array\.from\s*\(\s*|\[\s*\.\.\.)?document\.querySelector(?:All)?\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+      varToSels.set(vm[1], vm[2].split(",").map(normSelTok).filter(Boolean));
+    }
+    const expandTargetExpr = (expr) => {
+      const s = String(expr ?? "").trim();
+      if (!s) return [];
+      const q = /^(['"`])([\s\S]+)\1$/.exec(s);
+      if (q) return q[2].split(",").map(normSelTok).filter(Boolean);
+      if (s.startsWith("[") && s.endsWith("]")) {
+        const inner = s.slice(1, -1);
+        const out = [];
+        for (const part of inner.split(",")) {
+          for (const tok of expandTargetExpr(part)) out.push(tok);
+        }
+        return out;
+      }
+      if (/^[A-Za-z_$][\w$]*$/.test(s) && varToSels.has(s)) {
+        return varToSels.get(s);
+      }
+      return [];
+    };
+    const hiddenAtZeroSels = new Set();
+    const targetExprPat = `("[^"]+"|'[^']+'|\\[[^\\]]+\\]|[A-Za-z_$][\\w$]*)`;
+    const setCallRe = new RegExp(`\\b(?:tl|timeline|gsap)\\.set\\s*\\(\\s*${targetExprPat}\\s*,\\s*\\{([^{}]+)\\}(?:\\s*,\\s*([^)]+))?\\)`, "g");
+    for (const sm of allJs.matchAll(setCallRe)) {
+      const pos = sm[3] ? resolvePos(sm[3]) : 0;
+      if (pos !== null && pos > 0.05) continue;
+      if (!/\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(sm[2])) continue;
+      for (const p of expandTargetExpr(sm[1])) hiddenAtZeroSels.add(p);
+    }
+    // Collect reveal times per selector (fromTo / from / to with autoAlpha/opacity -> 1)
+    const revealTimes = [];
+    const tweenCallRe = new RegExp(`\\b(?:tl|timeline)\\.(fromTo|from|to)\\s*\\(\\s*${targetExprPat}\\s*,\\s*\\{([^{}]+)\\}(?:\\s*,\\s*\\{([^{}]+)\\})?\\s*,\\s*([^)]+)\\)`, "g");
+    for (const rm of allJs.matchAll(tweenCallRe)) {
+      const method = rm[1];
+      const targets = expandTargetExpr(rm[2]);
+      if (!targets.length) continue;
+      const v1 = rm[3];
+      const v2 = rm[4] || "";
+      const pos = resolvePos(rm[5]);
+      if (pos === null) continue;
+      // fromTo({ autoAlpha: 0 }, ...) without immediateRender: false also hides at t=0
+      if (method === "fromTo" && /\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(v1) && !/\bimmediateRender\s*:\s*false\b/.test(v2)) {
+        for (const t of targets) hiddenAtZeroSels.add(t);
+      }
+      const isReveal =
+        (method === "from" && /\b(?:autoAlpha|opacity)\s*:\s*0(?![.\d])/.test(v1)) ||
+        (method === "fromTo" && /\b(?:autoAlpha|opacity)\s*:\s*1\b/.test(v2)) ||
+        (method === "to" && /\b(?:autoAlpha|opacity)\s*:\s*1\b/.test(v1));
+      if (isReveal) {
+        for (const sel of targets) revealTimes.push({ sel, pos });
+      }
+    }
+    const earliestRevealForToken = (tok) => {
+      let best = Infinity;
+      for (const r of revealTimes) {
+        const parts = r.sel.split(",").map((s) => s.trim());
+        if (parts.some((p) => p === tok || p.endsWith(" " + tok))) {
+          if (r.pos < best) best = r.pos;
+        }
+      }
+      return best;
+    };
+    const isTokHiddenAtZero = (tok) => {
+      for (const h of hiddenAtZeroSels) {
+        if (h === tok || h.endsWith(" " + tok)) return true;
+      }
+      return false;
+    };
+    // Scan card/panel/cta/summary/modal/surface containers in <template>
+    const CARD_CONTAINER_RE = /(?:^|[-_])(card|panel|cta|summary|modal|surface)(?:$|[-_])/i;
+    const cardRe = /<(div|section|article)\b([^>]*)>/gi;
+    for (const cm of bodyMarkup.matchAll(cardRe)) {
+      const tag = cm[1].toLowerCase();
+      const attrs = cm[2];
+      const idM = /\bid\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      const clsM = /\bclass\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      const id = idM ? idM[1].trim() : "";
+      const classes = clsM ? clsM[1].trim().split(/\s+/).filter(Boolean) : [];
+      if (id === "stage-card" || id === "root") continue;
+      if (classes.some((c) => /^hf-stage|^bg$/.test(c))) continue;
+      const isCard =
+        CARD_CONTAINER_RE.test(id) ||
+        classes.some((c) => CARD_CONTAINER_RE.test(c));
+      if (!isCard) continue;
+      // Extract card inner slice
+      const start = cm.index + cm[0].length;
+      const innerRe = new RegExp(`<(\\/?)${tag}\\b[^>]*>`, "gi");
+      innerRe.lastIndex = start;
+      let depth = 1;
+      let end = bodyMarkup.length;
+      for (let im = innerRe.exec(bodyMarkup); im; im = innerRe.exec(bodyMarkup)) {
+        depth += im[1] ? -1 : 1;
+        if (depth === 0) { end = im.index; break; }
+      }
+      const inner = bodyMarkup.slice(start, end);
+      const cardToks = [
+        ...(id ? [`#${id}`] : []),
+        ...classes.map((c) => `.${c}`),
+      ];
+      let tCard = Infinity;
+      for (const tok of cardToks) {
+        const t = earliestRevealForToken(tok);
+        if (t < tCard) tCard = t;
+      }
+      if (!Number.isFinite(tCard)) continue;
+      // Walk inner DOM with a real open-tag stack so bare text wrappers like
+      // `<span>Thesis holds</span>` inherit their enclosing `.f7-row` class.
+      const childToks = new Set();
+      let hasUnhiddenText = false;
+      const stack = [];
+      const tokRe = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*)>|([^<]+)/g;
+      for (const tm of inner.matchAll(tokRe)) {
+        if (tm[4] !== undefined) {
+          if (!tm[4].trim()) continue;
+          const ancestorToks = [];
+          for (const frame of stack) {
+            for (const tk of frame.toks) ancestorToks.push(tk);
+          }
+          const hiddenHere = ancestorToks.some((t) => isTokHiddenAtZero(t));
+          if (!hiddenHere) {
+            hasUnhiddenText = true;
+            break;
+          }
+          for (const t of ancestorToks) {
+            if (isTokHiddenAtZero(t)) childToks.add(t);
+          }
+        } else {
+          const isClose = Boolean(tm[1]);
+          const tName = tm[2].toLowerCase();
+          const tAttrs = tm[3] || "";
+          const selfClose = /\/\s*$/.test(tAttrs) || /^(?:br|hr|img|input|path|line|circle|rect)$/.test(tName);
+          if (isClose) {
+            for (let k = stack.length - 1; k >= 0; k--) {
+              if (stack[k].tag === tName) { stack.splice(k); break; }
+            }
+          } else if (!selfClose) {
+            const tid = /\bid\s*=\s*["']([^"']+)["']/i.exec(tAttrs)?.[1];
+            const tcls = (/\bclass\s*=\s*["']([^"']+)["']/i.exec(tAttrs)?.[1] || "").trim().split(/\s+/).filter(Boolean);
+            const toks = [...(tid ? [`#${tid}`] : []), ...tcls.map((c) => `.${c}`)];
+            stack.push({ tag: tName, toks });
+          }
+        }
+      }
+      if (hasUnhiddenText || childToks.size === 0) continue;
+      let minChildReveal = Infinity;
+      for (const ct of childToks) {
+        const t = earliestRevealForToken(ct);
+        if (t < minChildReveal) minChildReveal = t;
+      }
+      if (!Number.isFinite(minChildReveal)) continue;
+      const gap = minChildReveal - tCard;
+      const label = id ? `#${id}` : `.${classes[0]}`;
+      if (gap > 1.8) {
+        fail(`card "${label}" arrives at ${tCard}s completely blank while all text children stay hidden until ${minChildReveal}s (${gap.toFixed(2)}s dead window > 1.8s) — reveal at least the card header/pill within <=0.5s of card arrival (empty_card_dead_window)`);
+      } else if (tCard >= 1.0 && gap > 0.25) {
+        fail(`mid-frame swapped container "${label}" arrives at ${tCard}s completely blank while all text children stay hidden until ${minChildReveal}s (${gap.toFixed(2)}s gap > 0.25s) — reveal the primary title/icon WITH the container (<=0.15s) (card_morph_empty_gap)`);
+      }
+    }
+  }
 }
 
 // --- warnings (do not gate) --------------------------------------------------
@@ -699,7 +1130,8 @@ try {
     dir = parent;
   }
   if (frameMd) {
-    const ramp = new Set(parseFrameFamilies(fs.readFileSync(frameMd, "utf8")).map((f) => normFamily(f)));
+    const frameMdText = fs.readFileSync(frameMd, "utf8");
+    const ramp = new Set(parseFrameFamilies(frameMdText).map((f) => normFamily(f)));
     const { keys } = loadCliAliases();
     const declared = extractDeclaredFamilies(html);
     const google = extractGoogleFamilies(html);
@@ -717,6 +1149,56 @@ try {
           seen.add(name);
           warn(`font_dead_fallback: "${name}" is an orphan fallback (not primary) — drop it`);
         });
+      }
+    }
+
+    // --- P2-2 (6b0fc5df F6): off_palette_color --------------------------------
+    // Catch vivid off-palette hexes (e.g. bright green #5db872 in code-editorial)
+    // that violate frame.md's declared colors: palette. Controlled by
+    // FRAME_SELFCHECK_PALETTE (default 1 = FAIL; 0 = WARN).
+    const parseHexRgb = (raw) => {
+      let h = String(raw || "").replace(/^#/, "").trim();
+      if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+      if (h.length !== 6 || !/^[0-9a-fA-F]{6}$/.test(h)) return null;
+      return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+    };
+    const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(frameMdText);
+    const colorBlockMatch = fmMatch ? /^colors:\s*(?:#.*)?\r?\n((?:[ \t]+.*\r?\n?)*)/m.exec(fmMatch[1]) : null;
+    const paletteRgbs = [];
+    if (colorBlockMatch) {
+      for (const hm of colorBlockMatch[1].matchAll(/#[0-9a-fA-F]{3,6}\b/g)) {
+        const rgb = parseHexRgb(hm[0]);
+        if (rgb) paletteRgbs.push(rgb);
+      }
+    }
+    if (paletteRgbs.length >= 2) {
+      const palFlag = (process.env.FRAME_SELFCHECK_PALETTE || "1").trim().toLowerCase();
+      const enforcePalette = !["0", "false", "off", "no"].includes(palFlag);
+      const styleAndSvg = [
+        ...[...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map((m) =>
+          m[1].replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\.hf-stage-[^{]*\{[^}]*\}/g, " "),
+        ),
+        ...[...html.matchAll(/\b(?:style|fill|stroke)\s*=\s*(["'])([\s\S]*?)\1/gi)].map((m) => m[2]),
+      ].join("\n");
+      const seenBad = new Set();
+      for (const hm of styleAndSvg.matchAll(/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g)) {
+        const hex = `#${hm[1].toLowerCase()}`;
+        if (seenBad.has(hex)) continue;
+        const rgb = parseHexRgb(hex);
+        if (!rgb) continue;
+        const chroma = Math.max(rgb[0], rgb[1], rgb[2]) - Math.min(rgb[0], rgb[1], rgb[2]);
+        if (chroma <= 40) continue; // ignore neutral black/white/gray/muted cream tints
+        let minDist = Infinity;
+        for (const p of paletteRgbs) {
+          const d = Math.hypot(rgb[0] - p[0], rgb[1] - p[1], rgb[2] - p[2]);
+          if (d < minDist) minDist = d;
+        }
+        if (minDist > 60) {
+          seenBad.add(hex);
+          const msg = `off-palette vivid hex color "${hex}" (min RGB dist ${Math.round(minDist)} > 60 from frame.md palette) — use a declared frame.md accent token (off_palette_color)`;
+          if (enforcePalette) fail(msg);
+          else warn(msg);
+        }
       }
     }
   }

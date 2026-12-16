@@ -33,6 +33,8 @@ VISUAL_REPAIR_ROUNDS_ENV = "HTMLVIDEO_FRAME_VISUAL_REPAIR_ROUNDS"
 VISUAL_DESIGN_THINKING_ENV = "HTMLVIDEO_FRAME_VISUAL_DESIGN_THINKING_TOKENS"
 VISUAL_BLUEPRINT_MAX_CHARS_ENV = "HTMLVIDEO_FRAME_VISUAL_BLUEPRINT_MAX_CHARS"
 VISUAL_TRUNC_KILL_ENV = "HTMLVIDEO_FRAME_VISUAL_TRUNC_KILL"
+VISUAL_WARMUP_ENV = "HTMLVIDEO_VISUAL_WARMUP_SECONDS"
+VISUAL_STAGGER_ENV = "HTMLVIDEO_VISUAL_STAGGER_SECONDS"
 DEFAULT_MAX_WORKERS = 16
 MAX_RETRY_ROUNDS = 1
 DEFAULT_REPAIR_ROUNDS = 2
@@ -40,7 +42,12 @@ DEFAULT_REPAIR_ROUNDS = 2
 # shared-stage spec; 24000 avoids Turn-1 cap hits on adaptive-thinking Qianfan.
 DEFAULT_DESIGN_THINKING_TOKENS = 24000
 DEFAULT_BLUEPRINT_MAX_CHARS = 5000
-DEFAULT_PREFIX_WARMUP_SECONDS = 5.0
+# P1-1 (6b0fc5df): Phase B workers share an identical ~11.2k-char (~3k-token)
+# prefix (system + Video direction + rule catalog). Warm F1 for 1.8s and stagger
+# subsequent launches by 0.25s so siblings hit prefix cache instead of a 64ms burst
+# missing 9/9. Rollback: HTMLVIDEO_VISUAL_WARMUP_SECONDS=0 HTMLVIDEO_VISUAL_STAGGER_SECONDS=0.
+DEFAULT_PREFIX_WARMUP_SECONDS = 1.8
+DEFAULT_LAUNCH_STAGGER_SECONDS = 0.25
 # Blueprints built exclusively for multi-pane software/UI screencasts: Phase A
 # must not assign them to conceptual/checklist/editorial frames.
 UI_ONLY_BLUEPRINTS = frozenset({"panel-edit-live-sync", "cursor-ui-demo"})
@@ -486,14 +493,31 @@ def _frame_summary_block(summaries: list[dict[str, str]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _is_portrait_preamble(preamble: str) -> bool:
+    """Return True when the storyboard preamble declares a portrait canvas (height > width)."""
+    text = preamble or ""
+    m = re.search(r"^\s*-?\s*(?:format|aspect)\s*:\s*([^\n]+)$", text, re.I | re.M)
+    if not m:
+        return False
+    val = m.group(1).strip().lower()
+    if "portrait" in val or "9:16" in val or "vertical" in val:
+        return True
+    dims = re.search(r"(\d+)\s*[x×]\s*(\d+)", val)
+    if dims:
+        return int(dims.group(2)) > int(dims.group(1))
+    return False
+
+
 def _build_design_prompt(
     preamble: str,
     frame_nums: list[str],
     tokens: str = "",
     catalog: frozenset[str] | None = None,
     summaries: list[dict[str, str]] | None = None,
+    is_portrait: bool | None = None,
 ) -> str:
     joined = ", ".join(frame_nums)
+    portrait = _is_portrait_preamble(preamble) if is_portrait is None else bool(is_portrait)
     intro = (
         "The frame.md design tokens are inlined below and the harness ALREADY wrote the "
         "`## Video direction` palette & type — do NOT read frame.md, do NOT restate "
@@ -503,6 +527,17 @@ def _build_design_prompt(
     cat = catalog if catalog is not None else _blueprint_catalog()
     catalog_block = _catalog_prompt_block(cat, _type_token_names(tokens))
     summary_block = _frame_summary_block(summaries or [])
+    layout_choices = (
+        "`top-stepper-center-card`, `center-scorecard`, or `none` "
+        "(PORTRAIT canvas — NEVER choose `left-rail-right-card`, which squeezes `#stage-card`)"
+        if portrait else
+        "`top-stepper-center-card`, `left-rail-right-card`, `center-scorecard`, or `none`"
+    )
+    layout_schema = (
+        "layout: <top-stepper-center-card | center-scorecard | none>\n"
+        if portrait else
+        "layout: <top-stepper-center-card | left-rail-right-card | center-scorecard | none>\n"
+    )
     return (
         "You are the GLOBAL design phase only of the aiflow-build-frame-visual "
         "contract (everything you need is inlined here — do not invoke any skill). "
@@ -512,10 +547,11 @@ def _build_design_prompt(
         "1. **Video direction — creative body** (plain prose with **bold** labels, NOT "
         "`##` headings — it joins the pre-written palette/type under the existing "
         "`## Video direction` heading; keep each bold item concise at 1–2 sentences, "
-        "≤ 250 words total across Section 1): color role-mapping (which candy = which "
-        "emphasis; text on white/cream surfaces MUST use `ink` — light/warm candies "
-        "like `yellow`, `lime`, `mint`, `peach`, `lavender`, `sky` are for pill/badge "
-        "FILLS only, NEVER text color on light surfaces), motion grammar, "
+        "≤ 250 words total across Section 1): color role-mapping (map ONLY the declared "
+        "`frame.md` palette roles — NEVER invent or import colors absent from `frame.md`; "
+        "body/headline text on light surfaces MUST use the preset's dark `ink` token, and "
+        "bright/pastel accent tokens from `frame.md` are for pill/badge/bar FILLS only, "
+        "NEVER low-contrast text color on light surfaces), motion grammar, "
         "rhythm/held-frames (name the breather vs reveal-cascade frame numbers), "
         "caption keep-out (root `captions.html` owns the bottom 17% — NEVER design, "
         "mention, or place an in-frame caption band, subtitle strip, or bottom rule), "
@@ -526,17 +562,18 @@ def _build_design_prompt(
         "**Shared stage** (which adjacent frames share one stage, the title text, "
         "and the COMPLETE numbered list of short slot labels that stay identical "
         "across every shared frame so inactive slots dim rather than turn "
-        "blank/`—`/renamed; describe ONLY semantics and slot-state progression — "
-        "NEVER invent card widths (`cqw`), column counts, single-vs-double card "
+        "blank/`—`/renamed; describe ONLY semantics and ONE static per-frame rail "
+        "state (`dim` / `active` / `done` / `warn` — NEVER write `active then done` within a "
+        "single frame); NEVER invent card widths (`cqw`), column counts, single-vs-double card "
         "structure or Flex/Grid geometry here: `## Shared stage spec` below is the "
         "single source of truth for stage geometry and `frame-packets` builds it "
         "as a two-part scaffold — a static pinned `.hf-stage-lockup` status rail "
         "+ a separate `#stage-card` hero content card; on summary/CTA frames where "
         "all slots are already `done`, keep `.hf-stage-slots` static in their "
         "completed `done` state — NEVER design an in-frame recap sweep that resets "
-        "completed slots back to `dim` (re-tinting completed slots to a semantic "
-        "warning color like `done:coral` on a contrast/sell frame is valid and NOT "
-        "a `dim` reset — decide immediately); `none` if none — the per-frame summary "
+        "completed slots back to `dim`; `done:<accent>` ALWAYS displays a checkmark `✓`, "
+        "and ONLY use `warn:<warning_accent>` when explicitly marking a failed/rejected/"
+        "anti-pattern slot with `×`; `none` if none — the per-frame summary "
         "below flags candidates).\n\n"
         "2. **Exact H2 parser-anchor heading `## Blueprint assignment` on its own line** "
         "(REQUIRED literal `## Blueprint assignment` — do NOT replace `##` with bold "
@@ -554,22 +591,22 @@ def _build_design_prompt(
         "3. **Exact H2 `## Shared stage spec` at the very end** (structured companion to "
         "**Shared stage** above so `frame-packets` stamps collision-free shared DOM into "
         "each frame's skeleton; emit `layout: none` when no frames share a stage). Pick "
-        "`layout:` ONLY from `top-stepper-center-card`, `left-rail-right-card`, "
-        "`center-scorecard`, or `none` (never invent other layout names; default "
+        f"`layout:` ONLY from {layout_choices} (never invent other layout names; default "
         "directly to `top-stepper-center-card` whenever frames share a checklist/"
         "stepper rail plus per-frame detail content — do not debate alternatives):\n\n"
         "## Shared stage spec\n"
-        "layout: <top-stepper-center-card | left-rail-right-card | center-scorecard | none>\n"
-        "title: <SHORT STAGE TITLE, or none>\n"
+        + layout_schema
+        + "title: <SHORT STAGE TITLE, or none>\n"
         "slots: <01 Label A | 02 Label B | 03 Label C — each label ≤ 20 characters "
         "including its number (2–4 short words, e.g. `01 One-line test`)>\n"
         "<one line per frame `F<num>: none` or `F<num>: [state1, state2, ...]` (optional "
         "`center-scorecard` prefix on a summary frame), where each slot state is `dim`, "
-        "`active:<palette_accent>`, or `done:<palette_accent>` — overview/intro shared-"
-        "stage frames with no single focused item ALWAYS use `[dim, dim, ...]`; once a "
-        "slot finishes on an earlier frame, keep it `done:<accent>` on later frames "
-        "instead of resetting to `dim` (re-tinting to `done:<warning_accent>` e.g. "
-        "`done:coral` on a reversal/sell frame is valid — never debate it)>\n\n"
+        "`active:<palette_accent>`, `done:<palette_accent>`, or `warn:<warning_accent>` — "
+        "overview/intro shared-stage frames with no single focused item ALWAYS use "
+        "`[dim, dim, ...]`; once a slot finishes on an earlier frame, keep it "
+        "`done:<accent>` on later frames instead of resetting to `dim` (`done:<accent>` "
+        "ALWAYS shows `✓`; use `warn:<warning_accent>` ONLY when a slot represents a "
+        "failed/rejected/warning state showing `×`)>\n\n"
         "Output this as your FINAL message text (no tools, no Write, no per-frame Scene "
         "lines — the per-frame workers do those). Keep thinking tight and decisive — "
         "pick one clear catalog shape per frame without enumerating every candidate. "
@@ -581,7 +618,31 @@ def _build_design_prompt(
     )
 
 
-def _normalize_design_contract(design_text: str) -> str:
+def _rewrite_portrait_shared_stage_layout(text: str) -> str:
+    """Deterministically coerce `left-rail-right-card` → `top-stepper-center-card` on portrait."""
+    idx = text.find("## Shared stage spec")
+    if idx == -1:
+        return text
+    head, tail = text[:idx], text[idx:]
+    nxt = re.search(r"\n## (?!Shared stage spec\b)", tail)
+    spec = tail[: nxt.start()] if nxt else tail
+    rest = tail[nxt.start() :] if nxt else ""
+    spec = re.sub(
+        r"(^\s*layout\s*:\s*)left-rail-right-card\b",
+        r"\1top-stepper-center-card",
+        spec,
+        flags=re.I | re.M,
+    )
+    spec = re.sub(
+        r"(^\s*[-*]?\s*F\d+\s*:\s*)left-rail-right-card\b",
+        r"\1top-stepper-center-card",
+        spec,
+        flags=re.I | re.M,
+    )
+    return head + spec + rest
+
+
+def _normalize_design_contract(design_text: str, is_portrait: bool = False) -> str:
     """Normalize minor heading formatting drift around `## Blueprint assignment`.
 
     Observed 2026-11-25 (6b06cfc0eeb0cbb3): the creative-body instruction's
@@ -589,6 +650,8 @@ def _normalize_design_contract(design_text: str) -> str:
     instead of `## Blueprint assignment` even though all 7 `F<n> = ...` lines
     were valid. Rewrite any bold/heading variant — or inject the heading before
     the first `F<n> = ...` block — into the canonical `## Blueprint assignment`.
+    When ``is_portrait`` is True, also coerce `left-rail-right-card` in
+    `## Shared stage spec` to `top-stepper-center-card`.
     """
     text = (design_text or "").strip()
     if not text:
@@ -596,16 +659,18 @@ def _normalize_design_contract(design_text: str) -> str:
     if _SHARED_STAGE_HEAD_RE.search(text):
         text = _SHARED_STAGE_HEAD_RE.sub("## Shared stage spec", text, count=1)
     if _BP_ASSIGN_HEAD_RE.search(text):
-        return _BP_ASSIGN_HEAD_RE.sub("## Blueprint assignment", text, count=1)
-    if "## Blueprint assignment" in text:
-        return text
-    m = _ASSIGN_LINE_RE.search(text)
-    if m:
-        before = text[: m.start()].rstrip()
-        after = text[m.start() :].lstrip()
-        if before:
-            return f"{before}\n\n## Blueprint assignment\n{after}"
-        return f"## Blueprint assignment\n{after}"
+        text = _BP_ASSIGN_HEAD_RE.sub("## Blueprint assignment", text, count=1)
+    elif "## Blueprint assignment" not in text:
+        m = _ASSIGN_LINE_RE.search(text)
+        if m:
+            before = text[: m.start()].rstrip()
+            after = text[m.start() :].lstrip()
+            text = (
+                f"{before}\n\n## Blueprint assignment\n{after}"
+                if before else f"## Blueprint assignment\n{after}"
+            )
+    if is_portrait:
+        text = _rewrite_portrait_shared_stage_layout(text)
     return text
 
 
@@ -1039,18 +1104,37 @@ def _build_worker_prompt(
         "render blank slots, `—` dashes, or renamed labels). The pre-built `.hf-stage-lockup` "
         "already renders the numbered progress slots — put ONLY this frame's single hero "
         "visual inside `#stage-card`, NEVER redraw a second copy of the numbered slot "
-        "checklist inside `#stage-card` and NEVER reset already-`done` slots to `dim` to "
-        "replay ticking. (4) Text on white/cream "
-        "surfaces MUST use `ink`; light candies (`yellow`/`lime`/`mint`/`peach`) are "
-        "pill fills only, never text on light surfaces. (5) NEVER fabricate quantitative "
+        "checklist inside `#stage-card`, NEVER reset already-`done` slots to `dim`, and "
+        "treat each frame's pre-stamped slot states as READ-ONLY (`active` shows `◦`, "
+        "`done` shows `✓`, `warn` shows `×`; describe them AS-IS, never instruct turning an `active` slot "
+        "into checked mid-frame). (4) Use ONLY colors declared in `frame.md` — NEVER "
+        "reference undeclared candy/pastel hues; text on light surfaces MUST use the "
+        "preset's dark `ink` token, and bright/pastel palette accent tokens are for "
+        "pill/badge/bar fills only, NEVER low-contrast CSS text color on light surfaces "
+        "(cards or pills with a colored side-stripe/icon MUST still carry concise dark "
+        "ink label text — never leave a full-width pill row blank). (5) NEVER fabricate quantitative "
         "figures, percentages, multipliers, or dollar amounts (e.g. `+28%`, `26%`, `3.2x`, "
         "`$10M`) — nor literal placeholders (`— figure —`, `{metric}`) — unless those "
         "exact numbers appear in `BRIEF.md` or this frame's `voiceover`; when no source "
         "numbers exist, use qualitative labels (e.g. `Growing` / `Profitable`, `Steep` / "
-        "`Fair`), unnumbered progress bars, or check icons instead. (6) Bind at most "
+        "`Fair`), unnumbered progress bars, or check icons instead. When adapting "
+        "`dataviz-countup` inside `#stage-card`, keep all 2–3 gauges/bars in a single "
+        "static side-by-side row (CSS grid, camera fixed — NEVER choreograph horizontal "
+        "camera-pan traversal across off-card instruments or multi-axis custom chart grids). "
+        "(6) Bind at most "
         "1–2 micro-interactions to any single word or phrase (e.g. type-on + color "
         "accent, OR pop + underline — NEVER stack character typing + trailing caret + "
-        "simultaneous underline draw + background/color flip on the same word).\n\n"
+        "simultaneous underline draw + background/color flip on the same word). "
+        "(7) When a split/comparison card arrives in Scene 1/2, its header pill or "
+        "primary label MUST arrive with the card (<=0.4s) — never park empty bordered "
+        "cards on screen waiting until Scene 3 for all text; when a prior strip/lockup "
+        "recedes into the background behind a new centered card, fade it to "
+        "`autoAlpha <= 0.10` or clear the center card's bounds so clipped old text never "
+        "peeks out behind the new card edge. (8) When Scene 2 flips a positive keyword "
+        "in-place into a negative contrast word (e.g. `minutes` → `days`), any upper/"
+        "leading modifier prefix (e.g. `ships in`) MUST hide or swap at the EXACT same "
+        "timestamp (e.g. to `takes` / `launch video`) — never leave the old positive "
+        "prefix above the inverted word (`SHIPS IN days`).\n\n"
         "`- rules:` is REQUIRED (a reply without it is rejected and re-dispatched): 1–3 "
         "ids MAX (never >3; extra rule recipes bloat the HTML worker prompt), plain "
         "comma-separated, each an exact rule id from the list below. Pick ONLY the "
@@ -1076,6 +1160,9 @@ def _build_worker_prompt(
         + bp_section
         + f"\n\n[CONTEXT — Frame {frame_num}, read-only, do not echo it back]\n"
         + block
+        + "\n\nThinking discipline: decide focal element + 2–3 scene windows in <=10 short "
+        "bullets, then emit `done OK` immediately — do NOT rehearse full prose drafts or "
+        "re-verify layout percentages multiple times in thinking."
         + f"\n\n[YOUR FRAME] Frame {frame_num} — start your reply with "
         f"`done OK {frame_num}`.\n"
         + (f"Your blueprint line is exactly: `- blueprint: {assigned_blueprint}`.\n"
@@ -1107,10 +1194,15 @@ def _tokens_to_prose(tokens: str) -> str:
             if not m:
                 continue
             fam = re.search(r'fontFamily:\s*"([^"]+)"', m.group(2))
-            size = re.search(r'(?:cqw|px):\s*([\d.]+)', m.group(2))
+            cqw_m = re.search(r"\bcqw:\s*([\d.]+)", m.group(2))
+            px_m = re.search(r"\bpx:\s*([\d.]+)", m.group(2))
             if fam:
-                unit = "cqw" if "cqw" in m.group(2) else "px"
-                sz = f" {size.group(1)}{unit}" if size else ""
+                if cqw_m:
+                    sz = f" {cqw_m.group(1)}cqw"
+                elif px_m:
+                    sz = f" {px_m.group(1)}px"
+                else:
+                    sz = ""
                 fonts.setdefault(fam.group(1), []).append(f"{m.group(1)}{sz}".strip())
     lines = []
     if colors:
@@ -1521,14 +1613,21 @@ def _run_frame_workers(
 
     additions: dict[str, str] = {}
     failed: list[str] = []
-    raw_warmup = os.environ.get("HTMLVIDEO_PREFIX_WARMUP_SECONDS", "").strip()
+    raw_warmup = os.environ.get(VISUAL_WARMUP_ENV, "").strip()
     try:
         warmup_s = float(raw_warmup) if raw_warmup else DEFAULT_PREFIX_WARMUP_SECONDS
     except ValueError:
         warmup_s = DEFAULT_PREFIX_WARMUP_SECONDS
+    raw_stagger = os.environ.get(VISUAL_STAGGER_ENV, "").strip()
+    try:
+        stagger_s = float(raw_stagger) if raw_stagger else DEFAULT_LAUNCH_STAGGER_SECONDS
+    except ValueError:
+        stagger_s = DEFAULT_LAUNCH_STAGGER_SECONDS
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         running: dict = {}
         for idx, fn in enumerate(order):
+            if idx >= 2 and stagger_s > 0 and running:
+                wait(list(running), timeout=stagger_s, return_when=FIRST_COMPLETED)
             fut = pool.submit(run_one, fn, 0, None)
             running[fut] = (fn, 0)
             if idx == 0 and len(order) > 1 and warmup_s > 0:
@@ -1616,8 +1715,10 @@ def run_visual_phase_a(project_dir: str, logger: logging.Logger) -> dict[str, st
         raise RuntimeError(
             f"blueprint catalog empty under {BLUEPRINTS_DIR} — cannot validate assignments"
         )
+    is_portrait = _is_portrait_preamble(preamble)
     design_prompt = _build_design_prompt(
-        preamble, order, tokens, catalog, _frame_summaries(blocks, order))
+        preamble, order, tokens, catalog, _frame_summaries(blocks, order),
+        is_portrait=is_portrait)
     design_thinking = str(_env_positive_int(
         VISUAL_DESIGN_THINKING_ENV, DEFAULT_DESIGN_THINKING_TOKENS, logger))
     design_trunc = {"trunc_kill": True} if _env_on(VISUAL_TRUNC_KILL_ENV, default=True) else {}
@@ -1630,7 +1731,7 @@ def run_visual_phase_a(project_dir: str, logger: logging.Logger) -> dict[str, st
         time.monotonic() - t0, drc, len(design_text or ""))
     if drc != 0:
         raise RuntimeError(f"claude visual design-contract failed rc:{drc}")
-    normalized_design = _normalize_design_contract(design_text)
+    normalized_design = _normalize_design_contract(design_text, is_portrait=is_portrait)
     if "## Blueprint assignment" not in normalized_design:
         warn = logger.warning if logger else logging.getLogger(__name__).warning
         warn("visual design missing ## Blueprint assignment — attempting targeted assignment repair")
@@ -1643,7 +1744,8 @@ def run_visual_phase_a(project_dir: str, logger: logging.Logger) -> dict[str, st
         )
         if rrc == 0 and repair_text:
             normalized_design = _splice_assignment(
-                normalized_design, _normalize_design_contract(repair_text)
+                normalized_design,
+                _normalize_design_contract(repair_text, is_portrait=is_portrait),
             )
     design = _scripted_direction_head(tokens) + "\n" + _validate_design_contract(normalized_design)
 
@@ -1679,7 +1781,9 @@ def run_visual_phase_a(project_dir: str, logger: logging.Logger) -> dict[str, st
             raise RuntimeError(
                 f"claude visual design assignment rewrite failed rc:{rrc} (bad: {bad})"
             )
-        design = _splice_assignment(design, _normalize_design_contract(rewrite_text))
+        design = _splice_assignment(
+            design, _normalize_design_contract(rewrite_text, is_portrait=is_portrait)
+        )
         if "## Blueprint assignment" not in design:
             raise RuntimeError(
                 "design assignment rewrite lost ## Blueprint assignment "

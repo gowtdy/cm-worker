@@ -1396,5 +1396,48 @@ class VerifySoftFailDegradedPassTest(unittest.TestCase, _ProjectMixin):
         self.assertIn("VISUAL_GATE: FAIL", calls[1])
 
 
+class VerifyPixelsGhostBorderAndPortraitTest(unittest.TestCase):
+    def test_ghost_border_only_card_fails_and_real_content_passes(self):
+        import importlib.util
+        from PIL import Image, ImageDraw
+
+        spec = importlib.util.spec_from_file_location("verify_pixels", "/app/scripts/verify-pixels.py")
+        vp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vp)
+
+        d = tempfile.mkdtemp(prefix="vp-ghost-")
+        self.addCleanup(shutil.rmtree, d, True)
+
+        # Portrait 1080x1920 top-stepper-center-card: #stage-card is (0.06..0.94, 0.175..0.795)
+        # 1) Ghost-border-only inner box (1px faint border + soft shadow, NO ink text)
+        ghost_path = os.path.join(d, "frame-00-at-3.0s.png")
+        img = Image.new("RGB", (1080, 1920), (250, 249, 245))
+        draw = ImageDraw.Draw(img)
+        # Draw a faint light-gray ghost border inside the portrait stage card (dist ~38 > 25, < 75)
+        draw.rectangle([180, 500, 900, 1200], outline=(218, 217, 213), width=4)
+        img.save(ghost_path)
+        res_ghost = vp.analyze(ghost_path, stage_layout="top-stepper-center-card")
+        fail_msgs = [msg for sev, msg in res_ghost["findings"] if sev == "FAIL"]
+        self.assertTrue(
+            any("ghost border only" in m or "empty #stage-card" in m for m in fail_msgs),
+            f"expected ghost border FAIL, got {res_ghost['findings']}",
+        )
+
+        # 2) Same card with dark ink text/icon block inside -> PASS
+        good_path = os.path.join(d, "frame-01-at-5.0s.png")
+        draw.rectangle([300, 750, 780, 900], fill=(20, 20, 19))
+        img.save(good_path)
+        res_good = vp.analyze(good_path, stage_layout="top-stepper-center-card")
+        good_fails = [msg for sev, msg in res_good["findings"] if sev == "FAIL"]
+        self.assertEqual(good_fails, [], f"expected PASS, got {good_fails}")
+
+        # 3) Real 6b0edeb03d0a3331 F9 snapshot regression (if present on disk)
+        real_f9 = "/app/videos/2026-12-01/userclm17956083283637832/6b0edeb03d0a3331/snapshots/frame-08-at-83.504s.png"
+        if os.path.isfile(real_f9):
+            res_f9 = vp.analyze(real_f9, stage_layout="left-rail-right-card")
+            f9_fails = [msg for sev, msg in res_f9["findings"] if sev == "FAIL"]
+            self.assertTrue(any("ghost border only" in m for m in f9_fails), f9_fails)
+
+
 if __name__ == "__main__":
     unittest.main()
