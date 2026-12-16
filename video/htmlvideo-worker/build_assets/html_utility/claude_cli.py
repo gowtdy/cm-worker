@@ -161,6 +161,12 @@ _INSPECT_PRELOAD = os.path.join(
 )
 _DEBUG_REQUEST_TRUTHY = frozenset({"1", "true", "yes", "on"})
 _DEBUG_REQUEST_FALSY = frozenset({"0", "false", "no", "off"})
+_API_BODIES_DIR = "/app/log/api-bodies"
+_DEFAULT_API_BODIES_MAX_DAYS = 7
+_DEFAULT_API_BODIES_MAX_MB = 500
+_API_BODIES_CLEANUP_INTERVAL_S = 3600.0
+_API_BODIES_CLEANUP_LOCK = threading.Lock()
+_LAST_API_BODIES_CLEANUP_TS = 0.0
 # Long adaptive-thinking turns can sit silent for minutes after "skill invoke".
 # Heartbeat + stderr progress lines keep htmlvideo_worker.log moving.
 _HEARTBEAT_DEFAULT_SECONDS = 15
@@ -973,6 +979,106 @@ def _wait_claude_proc(
     return "".join(stdout_chunks)
 
 
+def cleanup_api_bodies(
+    api_bodies_dir: str = _API_BODIES_DIR,
+    *,
+    max_age_days: int | None = None,
+    max_total_mb: int | None = None,
+    logger: logging.Logger | None = None,
+    force: bool = False,
+    now_ts: float | None = None,
+) -> dict[str, int]:
+    """Prune old or oversized debug dumps under ``log/api-bodies`` (P2-3).
+
+    Removes regular files older than ``max_age_days`` (env
+    ``HTMLVIDEO_API_BODIES_MAX_DAYS``, default 7), then deletes oldest remaining
+    files until total size fits under ``max_total_mb`` (env
+    ``HTMLVIDEO_API_BODIES_MAX_MB``, default 500). Set
+    ``HTMLVIDEO_API_BODIES_CLEANUP=0`` to disable. Throttled to once/hour unless
+    ``force=True``.
+    """
+    global _LAST_API_BODIES_CLEANUP_TS
+    if os.environ.get("HTMLVIDEO_API_BODIES_CLEANUP", "1").strip().lower() in _DEBUG_REQUEST_FALSY:
+        return {"removed": 0, "freed_bytes": 0, "remaining": 0, "remaining_bytes": 0}
+    cur_ts = time.time() if now_ts is None else float(now_ts)
+    if not force:
+        with _API_BODIES_CLEANUP_LOCK:
+            if cur_ts - _LAST_API_BODIES_CLEANUP_TS < _API_BODIES_CLEANUP_INTERVAL_S:
+                return {"removed": 0, "freed_bytes": 0, "remaining": 0, "remaining_bytes": 0}
+            _LAST_API_BODIES_CLEANUP_TS = cur_ts
+    if not api_bodies_dir or not os.path.isdir(api_bodies_dir):
+        return {"removed": 0, "freed_bytes": 0, "remaining": 0, "remaining_bytes": 0}
+    if max_age_days is None:
+        max_age_days = _env_positive_int(
+            "HTMLVIDEO_API_BODIES_MAX_DAYS", _DEFAULT_API_BODIES_MAX_DAYS, logger
+        )
+    if max_total_mb is None:
+        max_total_mb = _env_positive_int(
+            "HTMLVIDEO_API_BODIES_MAX_MB", _DEFAULT_API_BODIES_MAX_MB, logger
+        )
+    cutoff_ts = cur_ts - max(0, int(max_age_days)) * 86400
+    max_bytes = max(0, int(max_total_mb)) * 1024 * 1024
+
+    entries: list[tuple[float, int, str]] = []
+    try:
+        with os.scandir(api_bodies_dir) as it:
+            for de in it:
+                try:
+                    if not de.is_file(follow_symlinks=False):
+                        continue
+                    st = de.stat(follow_symlinks=False)
+                    entries.append((st.st_mtime, st.st_size, de.path))
+                except OSError:
+                    continue
+    except OSError:
+        return {"removed": 0, "freed_bytes": 0, "remaining": 0, "remaining_bytes": 0}
+
+    entries.sort(key=lambda item: item[0])  # oldest first
+    removed = 0
+    freed_bytes = 0
+    kept: list[tuple[float, int, str]] = []
+    for mtime, size, path in entries:
+        if mtime < cutoff_ts:
+            try:
+                os.unlink(path)
+                removed += 1
+                freed_bytes += size
+                continue
+            except OSError:
+                pass
+        kept.append((mtime, size, path))
+
+    total_bytes = sum(item[1] for item in kept)
+    idx = 0
+    while total_bytes > max_bytes and idx < len(kept):
+        _mtime, size, path = kept[idx]
+        idx += 1
+        try:
+            os.unlink(path)
+            removed += 1
+            freed_bytes += size
+            total_bytes -= size
+        except OSError:
+            continue
+
+    remaining = len(kept) - idx
+    if removed and logger:
+        logger.info(
+            "api-bodies cleanup dir=%s removed=%d freed=%.1fMB remaining=%d size=%.1fMB",
+            api_bodies_dir,
+            removed,
+            freed_bytes / (1024 * 1024),
+            remaining,
+            total_bytes / (1024 * 1024),
+        )
+    return {
+        "removed": removed,
+        "freed_bytes": freed_bytes,
+        "remaining": remaining,
+        "remaining_bytes": total_bytes,
+    }
+
+
 def _apply_debug_request_env(env: dict[str, str]) -> None:
     """When HTMLVIDEO_CLAUDE_DEBUG_REQUEST is explicitly enabled (=1/true/yes/on),
     dump full Anthropic request/response bodies to log/api-bodies and
@@ -992,6 +1098,10 @@ def _apply_debug_request_env(env: dict[str, str]) -> None:
     env["BUN_OPTIONS"] = (
         f"{existing} {preload_flag}".strip() if existing else preload_flag
     )
+    try:
+        cleanup_api_bodies()
+    except Exception:
+        pass
 
 
 def _child_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
