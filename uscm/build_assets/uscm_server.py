@@ -14,6 +14,7 @@
 import os
 import time
 import logging
+from logging.handlers import TimedRotatingFileHandler
 import argparse
 import random
 import hmac
@@ -28,7 +29,8 @@ from fastapi import FastAPI, Request, Query
 from utility.util import gen_reqid, map_lang_abbrev
 from cmwk_common.util import gen_res_dict
 from utility.request_util import (
-    get_real_ip, parse_json_body, parse_uid, validate_request, validate_signature, validate_text_length,
+    get_real_ip, parse_json_body, get_str, parse_uid, is_trusted_internal_request,
+    validate_request, validate_signature, validate_text_length,
     validate_gender, validate_audio_url, validate_internal_tts_url, validate_video_create_params,
     validate_video_intent_params, submit_and_dispatch_task, VIDEO_TTS_TRANSCRIBE,
 )
@@ -77,12 +79,24 @@ console_handler.setLevel(logging.INFO)
 console_handler.setFormatter(_formatter)
 logger.addHandler(console_handler)
 
-app_handler = logging.FileHandler(os.path.join(log_dir, 'uscm_server.log'))
+app_handler = TimedRotatingFileHandler(
+    os.path.join(log_dir, 'uscm_server.log'),
+    when='midnight',
+    backupCount=30,
+    encoding='utf-8',
+)
+app_handler.suffix = "%Y-%m-%d.log"
 app_handler.setLevel(logging.DEBUG)
 app_handler.setFormatter(_formatter)
 logger.addHandler(app_handler)
 
-error_handler = logging.FileHandler(os.path.join(log_dir, 'uscm_server_error.log'))
+error_handler = TimedRotatingFileHandler(
+    os.path.join(log_dir, 'uscm_server_error.log'),
+    when='midnight',
+    backupCount=30,
+    encoding='utf-8',
+)
+error_handler.suffix = "%Y-%m-%d.log"
 error_handler.setLevel(logging.ERROR)
 error_handler.setFormatter(_formatter)
 logger.addHandler(error_handler)
@@ -125,7 +139,7 @@ async def tts_endpoint(request: Request):
     
     # 验证签名
     timestamp = json_post_raw.get('tstamp', 0)
-    signature = json_post_raw.get('snature', '')
+    signature = get_str(json_post_raw, 'snature', '')
 
     tm = time.time()
     uid = parse_uid(json_post_raw.get("uid"))
@@ -133,38 +147,43 @@ async def tts_endpoint(request: Request):
     localtime = time.localtime(tm)
     today =  time.strftime(DAY_FORMAT, localtime)
     datetime = time.strftime("%Y%m%d_%H%M%S", localtime)
-    cnt = 0
     
-    email = json_post_raw.get("email", '')
-    domain = normalize_domain(json_post_raw.get("domain", ''))
-    output_format = json_post_raw.get("output_format", DEFAULT_FORMAT)
-    modelcat = json_post_raw.get("modelcat", '')
+    email = get_str(json_post_raw, "email", '')
+    domain = normalize_domain(get_str(json_post_raw, "domain", ''))
+    output_format = get_str(json_post_raw, "output_format", DEFAULT_FORMAT) or DEFAULT_FORMAT
+    modelcat = get_str(json_post_raw, "modelcat", '')
 
-    text = json_post_raw.get("text", '')
+    text = get_str(json_post_raw, "text", '')
     # 验证文本长度
     ret, msg = validate_text_length(text, MAX_TTS_TEXT_LENGTH, 0, reqid, logger)
     if ret != RetCode.OK:
-        logger.info(f'reqid:{reqid}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid},' \
-            f'email:{email}, refer:{referer}, textlen:{len(text)} {msg}!')
+        logger.warning(
+            f'tts, reqid:{reqid}, domain:{domain}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, '
+            f'email:{email}, refer:{referer}, textlen:{len(text)} {msg}!'
+        )
         return gen_res_dict(ret, msg)
     
     ret, msg = validate_signature(logger, timestamp, signature, text, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.TTS)
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
+        logger.warning(f'tts, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     required_credits = estimate_tts_credits(domain, text, modelcat=modelcat) if is_credits_enabled(domain) else 0
-    ret, msg, login, subscript, credits_cost = validate_request(
+    ret, msg, login, subscript, credits_cost = await asyncio.to_thread(
+        validate_request,
         logger, real_ip, referer, reqid, email, today, uid, ModuleType.TTS, domain, request,
         required_credits=required_credits,
     )
     auth_info = {"islogin": login, "subscript": subscript}
     if ret != RetCode.OK:
-        logger.info(f'reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} email:{email} uid:{uid} ret:{ret}, msg:{msg}')
+        logger.info(
+            f'tts, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} email:{email} uid:{uid} '
+            f'islogin:{login} subscript:{subscript} required_credits:{required_credits} ret:{ret}, msg:{msg}'
+        )
         return gen_res_dict(ret, msg, auth_info)
 
-    modelname = json_post_raw.get("modelname", '')
-    modellang = json_post_raw.get("modellang", 'english')
+    modelname = get_str(json_post_raw, "modelname", '')
+    modellang = get_str(json_post_raw, "modellang", 'english') or 'english'
 
     model_entry = get_common_model(modelcat, modelname)
     if not model_entry:
@@ -185,11 +204,17 @@ async def tts_endpoint(request: Request):
     if tts_modeltype == "index-tts":
         ok, emo_type, emo_alpha, emo_err = parse_emo_params(json_post_raw, logger)
         if not ok:
-            logger.warning(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} parse_emo_params failed: {emo_err}')
+            logger.warning(
+                f'tts, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} '
+                f'uid:{uid} email:{email} modelname:{modelname} parse_emo_params failed: {emo_err}'
+            )
             return gen_res_dict(RetCode.ERROR, emo_err, auth_info)
         ok2, speed, volume_db, sv_err = parse_speed_volume_params(json_post_raw, logger)
         if not ok2:
-            logger.warning(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} parse_speed_volume_params failed: {sv_err}')
+            logger.warning(
+                f'tts, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} '
+                f'uid:{uid} email:{email} modelname:{modelname} parse_speed_volume_params failed: {sv_err}'
+            )
             return gen_res_dict(RetCode.ERROR, sv_err, auth_info)
 
     task_cmd = '/api/genaudio'
@@ -210,7 +235,8 @@ async def tts_endpoint(request: Request):
         )
         task_sig = gpu_gen_tts
     task_req = json.dumps(payload, ensure_ascii=False)
-    ret, msg, _ = submit_and_dispatch_task(
+    ret, msg, _ = await asyncio.to_thread(
+        submit_and_dispatch_task,
         logger,
         reqid=reqid, first_ip=first_ip, real_ip=real_ip, email=email, uid=uid,
         domain=domain, module=ModuleType.TTS, task_cmd=task_cmd, task_req=task_req,
@@ -232,10 +258,10 @@ async def tts_endpoint(request: Request):
     }
     
     logger.info(
-        f'reqid:{reqid}, domain:{domain}, credits_cost:{credits_cost}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, '
-        f'modelcat:{modelcat}, modellang:{modellang} email:{email}, '
-        f'cost:{cost}, modelname:{modelname}, refer:{referer}, today req cnt:{cnt}, '
-        f'ret:{ret}'
+        f'tts, reqid:{reqid}, domain:{domain}, islogin:{login}, subscript:{subscript}, credits_cost:{credits_cost}, '
+        f'first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, email:{email}, '
+        f'modelcat:{modelcat}, modelname:{modelname}, model_type:{tts_modeltype}, modellang:{modellang}, '
+        f'cost:{cost}, refer:{referer}, ret:{ret}'
     )
     return res
 
@@ -256,7 +282,7 @@ async def gensoundTask(request: Request):
 
     # 验证签名
     timestamp = json_post_raw.get('tstamp', 0)
-    signature = json_post_raw.get('snature', '')
+    signature = get_str(json_post_raw, 'snature', '')
 
     tm = time.time()
     uid = parse_uid(json_post_raw.get("uid"))
@@ -264,11 +290,10 @@ async def gensoundTask(request: Request):
     localtime = time.localtime(tm)
     today =  time.strftime(DAY_FORMAT, localtime)
     datetime = time.strftime("%Y%m%d_%H%M%S", localtime)
-    cnt = 0
 
-    email = json_post_raw.get("email", '')
-    domain = normalize_domain(json_post_raw.get("domain", ''))
-    text = json_post_raw.get("text", '')
+    email = get_str(json_post_raw, "email", '')
+    domain = normalize_domain(get_str(json_post_raw, "domain", ''))
+    text = get_str(json_post_raw, "text", '')
     length = json_post_raw.get("length", 15)
     num = json_post_raw.get("num", 1)
     try:
@@ -287,29 +312,36 @@ async def gensoundTask(request: Request):
     # 验证文本长度
     ret, msg = validate_text_length(text, MAX_SOUND_TEXT_LENGTH, 0, reqid, logger)
     if ret != RetCode.OK:
-        logger.info(f'reqid:{reqid}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid},' \
-            f'email:{email}, refer:{referer}, length:{length}, num:{num} {msg}!')
+        logger.warning(
+            f'gensound, reqid:{reqid}, domain:{domain}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, '
+            f'email:{email}, refer:{referer}, textlen:{len(text)}, length:{length}, num:{num} {msg}!'
+        )
         return gen_res_dict(ret, msg)
 
     ret, msg = validate_signature(logger, timestamp, signature, text, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.SOUND)
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
+        logger.warning(f'gensound, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     required_credits = estimate_sound_credits(domain, num=num, length=length) if is_credits_enabled(domain) else 0
-    ret, msg, login, subscript, credits_cost = validate_request(
+    ret, msg, login, subscript, credits_cost = await asyncio.to_thread(
+        validate_request,
         logger, real_ip, referer, reqid, email, today, uid, ModuleType.SOUND, domain, request,
         required_credits=required_credits,
     )
     auth_info = {"islogin": login, "subscript": subscript}
     if ret != RetCode.OK:
-        logger.info(f'reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} email:{email} uid:{uid} ret:{ret}, msg:{msg}')
+        logger.info(
+            f'gensound, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} email:{email} uid:{uid} '
+            f'islogin:{login} subscript:{subscript} required_credits:{required_credits} ret:{ret}, msg:{msg}'
+        )
         return gen_res_dict(ret, msg, auth_info)
 
     task_cmd = '/api/gensound'
     payload = build_payload(reqid, uid, email, domain, text=text, length=length, num=num)
     task_req = json.dumps(payload, ensure_ascii=False)
-    ret, msg, _ = submit_and_dispatch_task(
+    ret, msg, _ = await asyncio.to_thread(
+        submit_and_dispatch_task,
         logger,
         reqid=reqid, first_ip=first_ip, real_ip=real_ip, email=email, uid=uid,
         domain=domain, module=ModuleType.SOUND, task_cmd=task_cmd, task_req=task_req,
@@ -331,10 +363,9 @@ async def gensoundTask(request: Request):
     }
 
     logger.info(
-        f'reqid:{reqid}, domain:{domain}, credits_cost:{credits_cost}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, '
-        f'email:{email}, length:{length}, num:{num}, '
-        f'cost:{cost}, refer:{referer}, today req cnt:{cnt}, '
-        f'ret:{ret}'
+        f'gensound, reqid:{reqid}, domain:{domain}, islogin:{login}, subscript:{subscript}, credits_cost:{credits_cost}, '
+        f'first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, email:{email}, length:{length}, num:{num}, '
+        f'cost:{cost}, refer:{referer}, ret:{ret}'
     )
     return res
 
@@ -354,7 +385,7 @@ async def extractaudio_endpoint(request: Request):
         return err
 
     timestamp = json_post_raw.get('tstamp', 0)
-    signature = json_post_raw.get('snature', '')
+    signature = get_str(json_post_raw, 'snature', '')
 
     tm = time.time()
     uid = parse_uid(json_post_raw.get("uid"))
@@ -363,40 +394,45 @@ async def extractaudio_endpoint(request: Request):
     today = time.strftime(DAY_FORMAT, localtime)
     datetime = time.strftime("%Y%m%d_%H%M%S", localtime)
 
-    email = json_post_raw.get("email", '')
-    domain = normalize_domain(json_post_raw.get("domain", ''))
-    upurl = json_post_raw.get("upurl", '')
+    email = get_str(json_post_raw, "email", '')
+    domain = normalize_domain(get_str(json_post_raw, "domain", ''))
+    upurl = get_str(json_post_raw, "upurl", '')
 
     if len(upurl.strip()) == 0:
         ret = RetCode.ERROR
         msg = f'upurl is invalid, reqid:{reqid}!'
-        logger.warning(f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} upurl:{upurl} referer:{referer}')
+        logger.warning(f'extractaudio, reqid:{reqid} domain:{domain} ip:{real_ip} uid:{uid} email:{email} msg:{msg} upurl:{upurl} referer:{referer}')
         return gen_res_dict(ret, msg)
 
     # 验证音频URL
     ret, msg, upfileinfo = validate_audio_url(upurl, reqid, first_ip, email, today, datetime, logger)
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_audio_url failed: {msg}')
+        logger.warning(f'extractaudio, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} validate_audio_url failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg = validate_signature(logger, timestamp, signature, upurl, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.AUDIO_EXTRACTOR)
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
+        logger.warning(f'extractaudio, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     required_credits = estimate_fixed_module_credits(domain, ModuleType.AUDIO_EXTRACTOR) if is_credits_enabled(domain) else 0
-    ret, msg, login, subscript, credits_cost = validate_request(
+    ret, msg, login, subscript, credits_cost = await asyncio.to_thread(
+        validate_request,
         logger, real_ip, referer, reqid, email, today, uid, ModuleType.AUDIO_EXTRACTOR, domain, request,
         required_credits=required_credits,
     )
     auth_info = {"islogin": login, "subscript": subscript}
     if ret != RetCode.OK:
-        logger.info(f'reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} email:{email} uid:{uid} ret:{ret}, msg:{msg}')
+        logger.info(
+            f'extractaudio, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} email:{email} uid:{uid} '
+            f'islogin:{login} subscript:{subscript} required_credits:{required_credits} ret:{ret}, msg:{msg}'
+        )
         return gen_res_dict(ret, msg, auth_info)
 
     payload = build_payload(reqid, uid, email, domain, upfileinfo=upfileinfo)
     task_req = json.dumps(payload, ensure_ascii=False)
-    ret, msg, _ = submit_and_dispatch_task(
+    ret, msg, _ = await asyncio.to_thread(
+        submit_and_dispatch_task,
         logger,
         reqid=reqid, first_ip=first_ip, real_ip=real_ip, email=email, uid=uid,
         domain=domain, module=ModuleType.AUDIO_EXTRACTOR, task_cmd=task_cmd, task_req=task_req,
@@ -418,8 +454,8 @@ async def extractaudio_endpoint(request: Request):
     }
 
     logger.info(
-        f'reqid:{reqid}, domain:{domain}, credits_cost:{credits_cost}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, '
-        f'email:{email}, cost:{cost}, refer:{referer}, upurl:{upurl}, '
+        f'extractaudio, reqid:{reqid}, domain:{domain}, islogin:{login}, subscript:{subscript}, credits_cost:{credits_cost}, '
+        f'first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, email:{email}, cost:{cost}, refer:{referer}, upurl:{upurl}, '
         f'ret:{ret}'
     )
     return res
@@ -440,7 +476,7 @@ async def cover_endpoint(request: Request):
         return err
 
     timestamp = json_post_raw.get('tstamp', 0)
-    signature = json_post_raw.get('snature', '')
+    signature = get_str(json_post_raw, 'snature', '')
 
     tm = time.time()
     uid = parse_uid(json_post_raw.get("uid"))
@@ -449,46 +485,50 @@ async def cover_endpoint(request: Request):
     today = time.strftime(DAY_FORMAT, localtime)
     datetime = time.strftime("%Y%m%d_%H%M%S", localtime)
 
-    email = json_post_raw.get("email", '')
-    domain = normalize_domain(json_post_raw.get("domain", ''))
-    modelname = json_post_raw.get("modelname", '')
-    modelcat = json_post_raw.get("modelcat", '')
-    modelgender = json_post_raw.get("modelgender", '').lower()
-    lang = json_post_raw.get("lang", 'english')
-    converturl = json_post_raw.get("converturl", '')
-    upgender = json_post_raw.get("upgender", '').lower()
+    email = get_str(json_post_raw, "email", '')
+    domain = normalize_domain(get_str(json_post_raw, "domain", ''))
+    modelname = get_str(json_post_raw, "modelname", '')
+    modelcat = get_str(json_post_raw, "modelcat", '')
+    modelgender = get_str(json_post_raw, "modelgender", '').lower()
+    lang = get_str(json_post_raw, "lang", 'english') or 'english'
+    converturl = get_str(json_post_raw, "converturl", '')
+    upgender = get_str(json_post_raw, "upgender", '').lower()
 
     if not validate_gender(upgender) or not validate_gender(modelgender):
         ret = RetCode.ERROR
         msg = f'upgender:{upgender} or modelgender:{modelgender} is invalid, reqid:{reqid}!'
-        logger.warning(f'cover, reqid:{reqid} ip:{real_ip} uid:{uid} email:{email}, msg: {msg}')
+        logger.warning(f'cover, reqid:{reqid} domain:{domain} ip:{real_ip} uid:{uid} email:{email}, msg: {msg}')
         return gen_res_dict(ret, msg)
 
     if (len(modelname.strip()) == 0 or len(modelcat.strip()) == 0 or len(lang.strip()) == 0 or len(converturl.strip()) == 0):
         ret = RetCode.ERROR
         msg = f'modelname:{modelname} or modelcat:{modelcat} or lang:{lang} or converturl:{converturl} is invalid, reqid:{reqid}!'
-        logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email}, msg: {msg}')
+        logger.warning(f'cover, reqid:{reqid} domain:{domain} ip:{real_ip} uid:{uid} email:{email}, msg: {msg}')
         return gen_res_dict(ret, msg)
 
     # 验证音频URL
     ret, msg, upfileinfo = validate_audio_url(converturl, reqid, first_ip, email, today, datetime, logger)
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_audio_url failed: {msg}')
+        logger.warning(f'cover, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} validate_audio_url failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg = validate_signature(logger, timestamp, signature, converturl, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.COVER)
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
+        logger.warning(f'cover, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     required_credits = estimate_fixed_module_credits(domain, ModuleType.COVER) if is_credits_enabled(domain) else 0
-    ret, msg, login, subscript, credits_cost = validate_request(
+    ret, msg, login, subscript, credits_cost = await asyncio.to_thread(
+        validate_request,
         logger, real_ip, referer, reqid, email, today, uid, ModuleType.COVER, domain, request,
         required_credits=required_credits,
     )
     auth_info = {"islogin": login, "subscript": subscript}
     if ret != RetCode.OK:
-        logger.info(f'reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} ret:{ret}, msg:{msg}')
+        logger.info(
+            f'cover, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} '
+            f'islogin:{login} subscript:{subscript} required_credits:{required_credits} ret:{ret}, msg:{msg}'
+        )
         return gen_res_dict(ret, msg, auth_info)
 
     payload = build_payload(
@@ -497,7 +537,8 @@ async def cover_endpoint(request: Request):
         upfileinfo=upfileinfo, upgender=upgender, lang=lang,
     )
     task_req = json.dumps(payload, ensure_ascii=False)
-    ret, msg, _ = submit_and_dispatch_task(
+    ret, msg, _ = await asyncio.to_thread(
+        submit_and_dispatch_task,
         logger,
         reqid=reqid, first_ip=first_ip, real_ip=real_ip, email=email, uid=uid,
         domain=domain, module=ModuleType.COVER, task_cmd=task_cmd, task_req=task_req,
@@ -516,8 +557,8 @@ async def cover_endpoint(request: Request):
     }
 
     logger.info(
-        f'cover, reqid:{reqid}, domain:{domain}, credits_cost:{credits_cost}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, '
-        f'modelcat:{modelcat}, lang:{lang} email:{email}, '
+        f'cover, reqid:{reqid}, domain:{domain}, islogin:{login}, subscript:{subscript}, credits_cost:{credits_cost}, '
+        f'first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, modelcat:{modelcat}, lang:{lang}, email:{email}, '
         f'modelname:{modelname}, refer:{referer}, ret:{ret}'
     )
     return res
@@ -538,7 +579,7 @@ async def vocal_endpoint(request: Request):
         return err
 
     timestamp = json_post_raw.get('tstamp', 0)
-    signature = json_post_raw.get('snature', '')
+    signature = get_str(json_post_raw, 'snature', '')
 
     tm = time.time()
     uid = parse_uid(json_post_raw.get("uid"))
@@ -547,40 +588,45 @@ async def vocal_endpoint(request: Request):
     today = time.strftime(DAY_FORMAT, localtime)
     datetime = time.strftime("%Y%m%d_%H%M%S", localtime)
 
-    email = json_post_raw.get("email", '')
-    domain = normalize_domain(json_post_raw.get("domain", ''))
-    upurl = json_post_raw.get("upurl", '')
+    email = get_str(json_post_raw, "email", '')
+    domain = normalize_domain(get_str(json_post_raw, "domain", ''))
+    upurl = get_str(json_post_raw, "upurl", '')
 
     if len(upurl.strip()) == 0:
         ret = RetCode.ERROR
         msg = f'upurl is invalid, reqid:{reqid}!'
-        logger.warning(f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} upurl:{upurl} referer:{referer}')
+        logger.warning(f'vocal, reqid:{reqid} domain:{domain} ip:{real_ip} uid:{uid} email:{email} msg:{msg} upurl:{upurl} referer:{referer}')
         return gen_res_dict(ret, msg)
 
     # 验证音频URL
     ret, msg, upfileinfo = validate_audio_url(upurl, reqid, first_ip, email, today, datetime, logger)
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_audio_url failed: {msg}')
+        logger.warning(f'vocal, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} validate_audio_url failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg = validate_signature(logger, timestamp, signature, upurl, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.VOCAL_ISOLATOR)
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
+        logger.warning(f'vocal, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     required_credits = estimate_fixed_module_credits(domain, ModuleType.VOCAL_ISOLATOR) if is_credits_enabled(domain) else 0
-    ret, msg, login, subscript, credits_cost = validate_request(
+    ret, msg, login, subscript, credits_cost = await asyncio.to_thread(
+        validate_request,
         logger, real_ip, referer, reqid, email, today, uid, ModuleType.VOCAL_ISOLATOR, domain, request,
         required_credits=required_credits,
     )
     auth_info = {"islogin": login, "subscript": subscript}
     if ret != RetCode.OK:
-        logger.info(f'reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} ret:{ret}, msg:{msg}')
+        logger.info(
+            f'vocal, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} '
+            f'islogin:{login} subscript:{subscript} required_credits:{required_credits} ret:{ret}, msg:{msg}'
+        )
         return gen_res_dict(ret, msg, auth_info)
 
     payload = build_payload(reqid, uid, email, domain, upfileinfo=upfileinfo)
     task_req = json.dumps(payload, ensure_ascii=False)
-    ret, msg, _ = submit_and_dispatch_task(
+    ret, msg, _ = await asyncio.to_thread(
+        submit_and_dispatch_task,
         logger,
         reqid=reqid, first_ip=first_ip, real_ip=real_ip, email=email, uid=uid,
         domain=domain, module=ModuleType.VOCAL_ISOLATOR, task_cmd=task_cmd, task_req=task_req,
@@ -599,8 +645,8 @@ async def vocal_endpoint(request: Request):
     }
 
     logger.info(
-        f'vocal, reqid:{reqid}, domain:{domain}, credits_cost:{credits_cost}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, '
-        f'email:{email}, refer:{referer}, ret:{ret}'
+        f'vocal, reqid:{reqid}, domain:{domain}, islogin:{login}, subscript:{subscript}, credits_cost:{credits_cost}, '
+        f'first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, email:{email}, refer:{referer}, ret:{ret}'
     )
     return res
 
@@ -620,7 +666,7 @@ async def instrument_endpoint(request: Request):
         return err
 
     timestamp = json_post_raw.get('tstamp', 0)
-    signature = json_post_raw.get('snature', '')
+    signature = get_str(json_post_raw, 'snature', '')
 
     tm = time.time()
     uid = parse_uid(json_post_raw.get("uid"))
@@ -629,40 +675,45 @@ async def instrument_endpoint(request: Request):
     today = time.strftime(DAY_FORMAT, localtime)
     datetime = time.strftime("%Y%m%d_%H%M%S", localtime)
 
-    email = json_post_raw.get("email", '')
-    domain = normalize_domain(json_post_raw.get("domain", ''))
-    upurl = json_post_raw.get("upurl", '')
+    email = get_str(json_post_raw, "email", '')
+    domain = normalize_domain(get_str(json_post_raw, "domain", ''))
+    upurl = get_str(json_post_raw, "upurl", '')
 
     if len(upurl.strip()) == 0:
         ret = RetCode.ERROR
         msg = f'upurl is invalid, reqid:{reqid}!'
-        logger.warning(f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} upurl:{upurl} referer:{referer}')
+        logger.warning(f'instrument, reqid:{reqid} domain:{domain} ip:{real_ip} uid:{uid} email:{email} msg:{msg} upurl:{upurl} referer:{referer}')
         return gen_res_dict(ret, msg)
 
     # 验证音频URL
     ret, msg, upfileinfo = validate_audio_url(upurl, reqid, first_ip, email, today, datetime, logger)
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_audio_url failed: {msg}')
+        logger.warning(f'instrument, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} validate_audio_url failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg = validate_signature(logger, timestamp, signature, upurl, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.VOCAL_REMOVER)
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
+        logger.warning(f'instrument, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     required_credits = estimate_fixed_module_credits(domain, ModuleType.VOCAL_REMOVER) if is_credits_enabled(domain) else 0
-    ret, msg, login, subscript, credits_cost = validate_request(
+    ret, msg, login, subscript, credits_cost = await asyncio.to_thread(
+        validate_request,
         logger, real_ip, referer, reqid, email, today, uid, ModuleType.VOCAL_REMOVER, domain, request,
         required_credits=required_credits,
     )
     auth_info = {"islogin": login, "subscript": subscript}
     if ret != RetCode.OK:
-        logger.info(f'reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} ret:{ret}, msg:{msg}')
+        logger.info(
+            f'instrument, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} '
+            f'islogin:{login} subscript:{subscript} required_credits:{required_credits} ret:{ret}, msg:{msg}'
+        )
         return gen_res_dict(ret, msg, auth_info)
 
     payload = build_payload(reqid, uid, email, domain, upfileinfo=upfileinfo)
     task_req = json.dumps(payload, ensure_ascii=False)
-    ret, msg, _ = submit_and_dispatch_task(
+    ret, msg, _ = await asyncio.to_thread(
+        submit_and_dispatch_task,
         logger,
         reqid=reqid, first_ip=first_ip, real_ip=real_ip, email=email, uid=uid,
         domain=domain, module=ModuleType.VOCAL_REMOVER, task_cmd=task_cmd, task_req=task_req,
@@ -681,8 +732,8 @@ async def instrument_endpoint(request: Request):
     }
 
     logger.info(
-        f'instrument, reqid:{reqid}, domain:{domain}, credits_cost:{credits_cost}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, '
-        f'email:{email}, refer:{referer}, ret:{ret}'
+        f'instrument, reqid:{reqid}, domain:{domain}, islogin:{login}, subscript:{subscript}, credits_cost:{credits_cost}, '
+        f'first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, email:{email}, refer:{referer}, ret:{ret}'
     )
     return res
 
@@ -702,7 +753,7 @@ async def video_intent_endpoint(request: Request):
         return err
 
     timestamp = json_post_raw.get('tstamp', 0)
-    signature = json_post_raw.get('snature', '')
+    signature = get_str(json_post_raw, 'snature', '')
 
     tm = time.time()
     uid = parse_uid(json_post_raw.get("uid"))
@@ -711,33 +762,37 @@ async def video_intent_endpoint(request: Request):
     today = time.strftime(DAY_FORMAT, localtime)
     datetime = time.strftime("%Y%m%d_%H%M%S", localtime)
 
-    email = json_post_raw.get("email", '')
-    domain = normalize_domain(json_post_raw.get("domain", ''))
-    content = json_post_raw.get("content", '')
-    uri = json_post_raw.get("uri", "")
+    email = get_str(json_post_raw, "email", '')
+    domain = normalize_domain(get_str(json_post_raw, "domain", ''))
+    content = get_str(json_post_raw, "content", '')
+    uri = get_str(json_post_raw, "uri", "")
 
     ret, msg, video_params = validate_video_intent_params(
         logger, json_post_raw, content, uri, reqid, first_ip, real_ip, uid, email, referer,
     )
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_video_intent_params failed: {msg}')
+        logger.warning(f'video_intent, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} validate_video_intent_params failed: {msg}')
         return gen_res_dict(ret, msg)
     source = video_params["source"]
     sign_text = video_params["sign_text"]
 
     ret, msg = validate_signature(logger, timestamp, signature, sign_text, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.VIDEO_INTENT)
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} source:{source} validate_signature failed: {msg}')
+        logger.warning(f'video_intent, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} source:{source} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     required_credits = estimate_video_intent_credits(domain) if is_credits_enabled(domain) else 0
-    ret, msg, login, subscript, credits_cost = validate_request(
+    ret, msg, login, subscript, credits_cost = await asyncio.to_thread(
+        validate_request,
         logger, real_ip, referer, reqid, email, today, uid, ModuleType.VIDEO_INTENT, domain, request,
         required_credits=required_credits,
     )
     auth_info = {"islogin": login, "subscript": subscript}
     if ret != RetCode.OK:
-        logger.info(f'reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} ret:{ret}, msg:{msg}')
+        logger.info(
+            f'video_intent, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} '
+            f'islogin:{login} subscript:{subscript} required_credits:{required_credits} ret:{ret}, msg:{msg}'
+        )
         return gen_res_dict(ret, msg, auth_info)
 
     payload = build_payload(
@@ -745,7 +800,8 @@ async def video_intent_endpoint(request: Request):
         content=content, uri=uri, source=source,
     )
     task_req = json.dumps(payload, ensure_ascii=False)
-    ret, msg, _ = submit_and_dispatch_task(
+    ret, msg, _ = await asyncio.to_thread(
+        submit_and_dispatch_task,
         logger,
         reqid=reqid, first_ip=first_ip, real_ip=real_ip, email=email, uid=uid,
         domain=domain, module=ModuleType.VIDEO_INTENT, task_cmd=task_cmd, task_req=task_req,
@@ -764,8 +820,9 @@ async def video_intent_endpoint(request: Request):
     }
 
     logger.info(
-        f'video_intent, reqid:{reqid}, domain:{domain}, credits_cost:{credits_cost}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, '
-        f'email:{email}, refer:{referer}, source:{source}, uri:{uri}, content length:{len(content)}, ret:{ret}'
+        f'video_intent, reqid:{reqid}, domain:{domain}, islogin:{login}, subscript:{subscript}, credits_cost:{credits_cost}, '
+        f'first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, email:{email}, refer:{referer}, source:{source}, uri:{uri}, '
+        f'content length:{len(content)}, ret:{ret}'
     )
     return res
 
@@ -785,7 +842,7 @@ async def create_video(request: Request):
         return err
 
     timestamp = json_post_raw.get('tstamp', 0)
-    signature = json_post_raw.get('snature', '')
+    signature = get_str(json_post_raw, 'snature', '')
 
     tm = time.time()
     uid = parse_uid(json_post_raw.get("uid"))
@@ -794,9 +851,9 @@ async def create_video(request: Request):
     today = time.strftime(DAY_FORMAT, localtime)
     datetime = time.strftime("%Y%m%d_%H%M%S", localtime)
 
-    email = json_post_raw.get("email", '')
-    domain = normalize_domain(json_post_raw.get("domain", ''))
-    content = json_post_raw.get("content", '')
+    email = get_str(json_post_raw, "email", '')
+    domain = normalize_domain(get_str(json_post_raw, "domain", ''))
+    content = get_str(json_post_raw, "content", '')
     if len(content) > 10000:
         logger.warning(
             f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} '
@@ -804,28 +861,36 @@ async def create_video(request: Request):
         )
         content = content[:10000]
 
-    message = json_post_raw.get("message", '')
+    message = get_str(json_post_raw, "message", '')
     ret, msg = validate_signature(logger, timestamp, signature, message, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.VIDEO_CREATE)
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} message:{message} validate_signature failed: {msg}')
+        message_preview = message[:200] if isinstance(message, str) else message
+        logger.warning(
+            f'video_create, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} '
+            f'message:{message_preview!r} validate_signature failed: {msg}'
+        )
         return gen_res_dict(ret, msg)
 
-    intent_taskid = json_post_raw.get("intent_taskid", "")
+    intent_taskid = get_str(json_post_raw, "intent_taskid", "").strip()
     ret, msg, video_params = validate_video_create_params(
         logger, json_post_raw, content, reqid, first_ip, real_ip, uid, email, referer,
     )
     if ret != RetCode.OK:
-        logger.error(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} validate_video_create_params failed: {msg}')
+        logger.warning(f'video_create, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} validate_video_create_params failed: {msg}')
         return gen_res_dict(ret, msg)
 
     required_credits = estimate_video_credits(domain, video_params["duration"]) if is_credits_enabled(domain) else 0
-    ret, msg, login, subscript, credits_cost = validate_request(
+    ret, msg, login, subscript, credits_cost = await asyncio.to_thread(
+        validate_request,
         logger, real_ip, referer, reqid, email, today, uid, ModuleType.VIDEO_CREATE, domain, request,
         required_credits=required_credits,
     )
     auth_info = {"islogin": login, "subscript": subscript}
     if ret != RetCode.OK:
-        logger.info(f'reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} ret:{ret}, msg:{msg}')
+        logger.info(
+            f'video_create, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} '
+            f'islogin:{login} subscript:{subscript} required_credits:{required_credits} ret:{ret}, msg:{msg}'
+        )
         return gen_res_dict(ret, msg, auth_info)
 
     payload = build_payload(
@@ -834,7 +899,8 @@ async def create_video(request: Request):
         **video_params,
     )
     task_req = json.dumps(payload, ensure_ascii=False)
-    ret, msg, _ = submit_and_dispatch_task(
+    ret, msg, _ = await asyncio.to_thread(
+        submit_and_dispatch_task,
         logger,
         reqid=reqid, first_ip=first_ip, real_ip=real_ip, email=email, uid=uid,
         domain=domain, module=ModuleType.VIDEO_CREATE, task_cmd=task_cmd, task_req=task_req,
@@ -853,8 +919,11 @@ async def create_video(request: Request):
     }
 
     logger.info(
-        f'video_create, reqid:{reqid}, domain:{domain}, credits_cost:{credits_cost}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, '
-        f'email:{email}, refer:{referer}, content length:{len(content)}, ret:{ret}'
+        f'video_create, reqid:{reqid}, domain:{domain}, islogin:{login}, subscript:{subscript}, credits_cost:{credits_cost}, '
+        f'first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, email:{email}, '
+        f'aspect:{video_params["aspect"]}, duration:{video_params["duration"]}, style:{video_params["style"]}, '
+        f'modelcat:{video_params["modelcat"]}, modelname:{video_params["modelname"]}, intent_taskid:{intent_taskid}, '
+        f'refer:{referer}, content length:{len(content)}, ret:{ret}'
     )
     return res
 
@@ -874,7 +943,7 @@ async def transcribe_endpoint(request: Request):
     if err is not None:
         return err
     timestamp = json_post_raw.get('tstamp', 0)
-    signature = json_post_raw.get('snature', '')
+    signature = get_str(json_post_raw, 'snature', '')
 
     tm = time.time()
     uid = parse_uid(json_post_raw.get("uid"))
@@ -882,47 +951,63 @@ async def transcribe_endpoint(request: Request):
     today = time.strftime(DAY_FORMAT, time.localtime(tm))
     datetime = time.strftime("%Y%m%d_%H%M%S", time.localtime(tm))
 
-    email = json_post_raw.get("email", '')
-    domain = normalize_domain(json_post_raw.get("domain", ''))
+    email = get_str(json_post_raw, "email", '').strip()
+    domain = normalize_domain(get_str(json_post_raw, "domain", ''))
 
-    upurl = json_post_raw.get("upurl", '')
-    language = json_post_raw.get("language", 'en')
-    output_format = (json_post_raw.get("format", 'json') or 'json').strip().lower()
+    upurl = get_str(json_post_raw, "upurl", '')
+    language = get_str(json_post_raw, "language", 'en') or 'en'
+    output_format = (get_str(json_post_raw, "format", 'json') or 'json').strip().lower()
 
     if output_format not in ALLOWED_TRANSCRIBE_FORMATS:
-        logger.warning(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} Invalid format: {output_format}')
+        logger.warning(f'transcribe, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} Invalid format: {output_format}')
         return gen_res_dict(RetCode.ERROR, f'Invalid format: {output_format}')
 
     engine = resolve_transcribe_engine(language)
     if engine != 'whisper':
+        logger.warning(
+            f'transcribe, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} '
+            f'language:{language} unsupported transcribe engine: {engine}'
+        )
         return gen_res_dict(RetCode.ERROR, f'unsupported transcribe engine: {engine}')
 
-    if email == VIDEO_TTS_TRANSCRIBE:
+    is_internal_transcribe = email == VIDEO_TTS_TRANSCRIBE
+    if is_internal_transcribe and not is_trusted_internal_request(request, real_ip, logger=logger):
+        logger.warning(
+            f'transcribe, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} '
+            f'untrusted internal transcribe caller rejected'
+        )
+        return gen_res_dict(RetCode.LOGIN_EXPIRED, RetCode.LOGIN_EXPIRED.default_msg)
+
+    if is_internal_transcribe:
         ret, msg, upfileinfo = validate_internal_tts_url(upurl, reqid, first_ip, email, today, datetime, logger)
         validate_fn_name = 'validate_internal_tts_url'
     else:
         ret, msg, upfileinfo = validate_audio_url(upurl, reqid, first_ip, email, today, datetime, logger)
         validate_fn_name = 'validate_audio_url'
     if ret != RetCode.OK:
-        logger.warning(f'reqid:{reqid} real_ip:{real_ip} uid:{uid} email:{email} {validate_fn_name} failed: {msg}')
+        logger.warning(f'transcribe, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} {validate_fn_name} failed: {msg}')
         return gen_res_dict(ret, msg)
 
     ret, msg = validate_signature(logger, timestamp, signature, upurl, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.TRANSCRIBE)
     if ret != RetCode.OK:
-        logger.warning(f'reqid:{reqid} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
+        logger.warning(f'transcribe, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     required_credits = (
-        0 if email == VIDEO_TTS_TRANSCRIBE
+        0 if is_internal_transcribe
         else (estimate_fixed_module_credits(domain, ModuleType.TRANSCRIBE) if is_credits_enabled(domain) else 0)
     )
-    ret, msg, login, subscript, credits_cost = validate_request(
+    ret, msg, login, subscript, credits_cost = await asyncio.to_thread(
+        validate_request,
         logger, real_ip, referer, reqid, email, today, uid, ModuleType.TRANSCRIBE, domain, request,
         required_credits=required_credits,
     )
     auth_info = {"islogin": login, "subscript": subscript}
     if ret != RetCode.OK:
-        logger.info(f'reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} ret:{ret}, msg:{msg}')
+        logger.info(
+            f'transcribe, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} '
+            f'islogin:{login} subscript:{subscript} required_credits:{required_credits} ret:{ret}, msg:{msg}'
+        )
         return gen_res_dict(ret, msg, auth_info)
 
     payload = build_payload(
@@ -930,7 +1015,8 @@ async def transcribe_endpoint(request: Request):
         upfileinfo=upfileinfo, language=language, output_format=output_format,
     )
     task_req = json.dumps(payload, ensure_ascii=False)
-    ret, msg, _ = submit_and_dispatch_task(
+    ret, msg, _ = await asyncio.to_thread(
+        submit_and_dispatch_task,
         logger,
         reqid=reqid, first_ip=first_ip, real_ip=real_ip, email=email, uid=uid,
         domain=domain, module=ModuleType.TRANSCRIBE, task_cmd=task_cmd, task_req=task_req,
@@ -952,8 +1038,9 @@ async def transcribe_endpoint(request: Request):
     }
 
     logger.info(
-        f'reqid:{reqid}, domain:{domain}, credits_cost:{credits_cost}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, '
-        f'email:{email}, language:{language}, format:{output_format}, '
+        f'transcribe, reqid:{reqid}, domain:{domain}, islogin:{login}, subscript:{subscript}, credits_cost:{credits_cost}, '
+        f'first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, email:{email}, '
+        f'engine:{engine}, language:{language}, format:{output_format}, upurl:{upurl}, '
         f'cost:{cost}, refer:{referer}, ret:{ret}'
     )
     return res
