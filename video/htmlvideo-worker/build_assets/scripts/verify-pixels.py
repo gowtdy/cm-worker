@@ -31,7 +31,7 @@ import sys
 from collections import Counter
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageDraw
 except ImportError as e:  # pragma: no cover
     print(f"[verify-pixels] PIL not installed: {e}", file=sys.stderr)
     sys.exit(2)
@@ -69,6 +69,10 @@ STAGE_CARD_CONTRAST_MIN_RATIO = 0.0015
 STAGE_CARD_COLLAPSE_BAND = 0.22
 STAGE_CARD_COLLAPSE_SHARE = 0.75
 STAGE_CARD_COLLAPSE_OPP_MAX = 0.01
+# P2-1 (2026-12-16): soft WARN for visually sparse `#stage-card` interiors
+# (e.g. unlabeled dot-only or >75% blank CTA cards; observe as WARN before FAIL).
+STAGE_CARD_SPARSE_ACTIVE_RATIO = 0.03
+STAGE_CARD_SPARSE_CONTRAST_RATIO = 0.008
 
 _SCENE_TAG_RE = re.compile(r"<div\b[^>]*>", re.IGNORECASE)
 _SRC_ATTR_RE = re.compile(r'data-composition-src="([^"]*compositions/frames/[^"]+)"')
@@ -242,6 +246,14 @@ def _probe_stage_card_interior(img, small_px, sw, sh, layout):
             "FAIL",
             f"collapsed content inside #stage-card (top 22% holds {top_share * 100:.1f}%, bottom 50% has {bot_density * 100:.2f}%)",
         ))
+    elif (
+        active_ratio < STAGE_CARD_SPARSE_ACTIVE_RATIO
+        and contrast_ratio < STAGE_CARD_SPARSE_CONTRAST_RATIO
+    ):
+        findings.append((
+            "WARN",
+            f"sparse #stage-card interior ({active_ratio * 100:.2f}% active, {contrast_ratio * 100:.2f}% contrast)",
+        ))
     return findings, meta
 
 def rgb_dist(a, b):
@@ -324,15 +336,88 @@ def analyze(path, stage_layout=None):
         out["stage_card"] = stage_card_meta
     return out
 
+_FRAME_NUM_RE = re.compile(r"^frame-(\d+)-at-")
+
+
+def _snapshot_sort_key(path):
+    base = os.path.basename(path)
+    m = _FRAME_NUM_RE.match(base)
+    return (int(m.group(1)) if m else 10**9, base)
+
+
+def rebuild_contact_sheets(videodir, snaps=None, cols=3, cell_width=600, page_size=9):
+    """Stitch `snapshots/frame-*.png` into 3x3 paginated `contact-sheet*.jpg` (P1-4)."""
+    snap_dir = os.path.join(videodir, "snapshots")
+    if snaps is None:
+        snaps = sorted(
+            glob.glob(os.path.join(snap_dir, "frame-*.png")),
+            key=_snapshot_sort_key,
+        )
+    if not snaps:
+        return []
+    for old in glob.glob(os.path.join(snap_dir, "contact-sheet*.jpg")):
+        try:
+            os.unlink(old)
+        except OSError:
+            pass
+    try:
+        thumb_resample = Image.Resampling.LANCZOS
+    except AttributeError:  # PIL < 9
+        thumb_resample = Image.LANCZOS
+    pages = [snaps[i : i + page_size] for i in range(0, len(snaps), page_size)]
+    written = []
+    label_h = 26
+    pad = 8
+    for p_idx, page in enumerate(pages, start=1):
+        thumbs = []
+        cell_h = 0
+        for sp in page:
+            with Image.open(sp) as im:
+                rgb = im.convert("RGB")
+                w, h = rgb.size
+                th = max(1, int(round(h * (cell_width / max(1, w)))))
+                resized = rgb.resize((cell_width, th), thumb_resample)
+                thumbs.append((os.path.basename(sp), resized))
+                cell_h = max(cell_h, th)
+        rows = (len(thumbs) + cols - 1) // cols
+        actual_cols = min(cols, len(thumbs))
+        sheet_w = pad + actual_cols * (cell_width + pad)
+        sheet_h = pad + rows * (cell_h + label_h + pad)
+        sheet = Image.new("RGB", (sheet_w, sheet_h), (24, 24, 27))
+        draw = ImageDraw.Draw(sheet)
+        for idx, (fname, thumb) in enumerate(thumbs):
+            r, c = divmod(idx, cols)
+            x = pad + c * (cell_width + pad)
+            y = pad + r * (cell_h + label_h + pad)
+            draw.rectangle([x, y, x + cell_width - 1, y + label_h - 1], fill=(39, 39, 42))
+            draw.text((x + 8, y + 6), fname[:-4], fill=(244, 244, 245))
+            sheet.paste(thumb, (x, y + label_h))
+        out_name = "contact-sheet.jpg" if len(pages) == 1 else f"contact-sheet-{p_idx}.jpg"
+        out_path = os.path.join(snap_dir, out_name)
+        sheet.save(out_path, format="JPEG", quality=85, optimize=True)
+        written.append(out_path)
+    return written
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--videodir", required=True)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--rebuild-contact-sheet", action="store_true")
     args = ap.parse_args()
-    snaps = sorted(glob.glob(os.path.join(args.videodir, "snapshots", "frame-*.png")))
+    snaps = sorted(
+        glob.glob(os.path.join(args.videodir, "snapshots", "frame-*.png")),
+        key=_snapshot_sort_key,
+    )
     if not snaps:
         print("[verify-pixels] no snapshots/frame-*.png found — run snapshot first", file=sys.stderr)
         sys.exit(2)
+    if args.rebuild_contact_sheet:
+        try:
+            rebuild_contact_sheets(args.videodir, snaps=snaps)
+        except Exception as e:
+            print(f"[verify-pixels] failed to rebuild contact-sheet: {e}", file=sys.stderr)
+            sys.exit(2)
     stage_intervals = _load_stage_card_intervals(args.videodir) if _stage_card_probe_enabled() else []
     results, fails = [], 0
     for s in snaps:
