@@ -42,12 +42,12 @@ DEFAULT_REPAIR_ROUNDS = 2
 # shared-stage spec; 24000 avoids Turn-1 cap hits on adaptive-thinking Qianfan.
 DEFAULT_DESIGN_THINKING_TOKENS = 24000
 DEFAULT_BLUEPRINT_MAX_CHARS = 5000
-# P1-1 (6b0fc5df): Phase B workers share an identical ~11.2k-char (~3k-token)
-# prefix (system + Video direction + rule catalog). Warm F1 for 1.8s and stagger
-# subsequent launches by 0.25s so siblings hit prefix cache instead of a 64ms burst
-# missing 9/9. Rollback: HTMLVIDEO_VISUAL_WARMUP_SECONDS=0 HTMLVIDEO_VISUAL_STAGGER_SECONDS=0.
-DEFAULT_PREFIX_WARMUP_SECONDS = 1.8
-DEFAULT_LAUNCH_STAGGER_SECONDS = 0.25
+# P1-2 (2026-12-16): Phase B workers share an identical ~11.2k-char (~3k-token)
+# prefix (system + Video direction + rule catalog). CLI cold startup takes ~1.2-1.5s,
+# so warm F1 for 3.0s and stagger subsequent launches by 0.35s so siblings reliably
+# hit prefix cache. Rollback: HTMLVIDEO_VISUAL_WARMUP_SECONDS=1.8 HTMLVIDEO_VISUAL_STAGGER_SECONDS=0.25.
+DEFAULT_PREFIX_WARMUP_SECONDS = 3.0
+DEFAULT_LAUNCH_STAGGER_SECONDS = 0.35
 # Blueprints built exclusively for multi-pane software/UI screencasts: Phase A
 # must not assign them to conceptual/checklist/editorial frames.
 UI_ONLY_BLUEPRINTS = frozenset({"panel-edit-live-sync", "cursor-ui-demo"})
@@ -606,7 +606,11 @@ def _build_design_prompt(
         "`[dim, dim, ...]`; once a slot finishes on an earlier frame, keep it "
         "`done:<accent>` on later frames instead of resetting to `dim` (`done:<accent>` "
         "ALWAYS shows `✓`; use `warn:<warning_accent>` ONLY when a slot represents a "
-        "failed/rejected/warning state showing `×`)>\n\n"
+        "failed/rejected/warning state showing `×`). Surface consistency: every frame "
+        "hosted on a Shared Stage (`F<num>: [...]` not `none`) shares ONE pixel-locked "
+        "light `#stage-card` surface — NEVER assign dark surface fills (`navy`/`navy-elev`/"
+        "`ink` card fills) to frames hosted on the Shared Stage; if a frame requires a "
+        "full dark stage, set its Shared Stage entry to `none`>\n\n"
         "Output this as your FINAL message text (no tools, no Write, no per-frame Scene "
         "lines — the per-frame workers do those). Keep thinking tight and decisive — "
         "pick one clear catalog shape per frame without enumerating every candidate. "
@@ -1107,7 +1111,10 @@ def _build_worker_prompt(
         "checklist inside `#stage-card`, NEVER reset already-`done` slots to `dim`, and "
         "treat each frame's pre-stamped slot states as READ-ONLY (`active` shows `◦`, "
         "`done` shows `✓`, `warn` shows `×`; describe them AS-IS, never instruct turning an `active` slot "
-        "into checked mid-frame). (4) Use ONLY colors declared in `frame.md` — NEVER "
+        "into checked mid-frame); on summary/CTA frames inside `#stage-card`, ALWAYS include "
+        "1 concise primary headline PLUS 1 supporting subhead or pill/metric group alongside "
+        "any CTA button or progress dots (never leave >70% of `#stage-card` blank with only "
+        "unlabeled dots or a lone small pill). (4) Use ONLY colors declared in `frame.md` — NEVER "
         "reference undeclared candy/pastel hues; text on light surfaces MUST use the "
         "preset's dark `ink` token, and bright/pastel palette accent tokens are for "
         "pill/badge/bar fills only, NEVER low-contrast CSS text color on light surfaces "
@@ -1160,9 +1167,10 @@ def _build_worker_prompt(
         + bp_section
         + f"\n\n[CONTEXT — Frame {frame_num}, read-only, do not echo it back]\n"
         + block
-        + "\n\nThinking discipline: decide focal element + 2–3 scene windows in <=10 short "
-        "bullets, then emit `done OK` immediately — do NOT rehearse full prose drafts or "
-        "re-verify layout percentages multiple times in thinking."
+        + "\n\nThinking discipline: Keep thinking brief (<800 words): pick Scene windows "
+        "and 2–3 catalog rules directly without drafting prose twice; decide focal element "
+        "+ 2–3 scene windows in <=10 short bullets, then emit `done OK` immediately — do "
+        "NOT rehearse full prose drafts or re-verify layout percentages multiple times in thinking."
         + f"\n\n[YOUR FRAME] Frame {frame_num} — start your reply with "
         f"`done OK {frame_num}`.\n"
         + (f"Your blueprint line is exactly: `- blueprint: {assigned_blueprint}`.\n"
@@ -1249,8 +1257,12 @@ def _diagnose_worker_reply(
     cells name known palette roles / motion-grammar easings."""
     if not text or not text.strip():
         return "empty reply"
-    if not _SCENES_RE.search(text):
+    norm_text = _normalize_scene_lines(text)
+    scenes_found = _SCENES_RE.findall(norm_text)
+    if not scenes_found:
         return "missing `Scene N (a–b s): …` lines"
+    if len(scenes_found) < 2:
+        return "need at least 2 `Scene N (a–b s):` lines"
     missing = [name for name, rx in (("focal", _FOCAL_RE), ("roles", _ROLES_RE))
                if not rx.search(text)]
     if missing:
@@ -1345,8 +1357,17 @@ def _diagnose_ledger(text: str, color_catalog: frozenset[str] | None = None) -> 
 
 
 def _normalize_scene_lines(text: str) -> str:
-    """Strip list/bold prefixes and indentation so every Scene line is the bare
-    `Scene N (…): …` form, and un-indent the `- focal:`-style field lines."""
+    """Split inline multi-Scene lines, strip list/bold prefixes and indentation
+    so every Scene line is the bare `Scene N (…): …` form, and un-indent the
+    `- focal:`-style field lines."""
+    # P1-3 (2026-12-16, Run 1 F9): split "Scene 1 (...): ... Scene 2 (...): ..."
+    # jammed onto a single physical line BEFORE _normalize_scene_windows runs.
+    text = re.sub(
+        r"(?<=\S)[ \t]+(?=(?:[-*]+[ \t]+)?(?:\*\*[ \t]*)?Scene[ \t]+[2-9]\d*[ \t]*\()",
+        "\n",
+        text,
+    )
+
     def fix(m: re.Match) -> str:
         prefix, rest = m.group(1), m.group(2)
         if "**" in prefix:
