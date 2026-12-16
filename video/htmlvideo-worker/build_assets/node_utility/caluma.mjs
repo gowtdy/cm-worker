@@ -68,6 +68,11 @@ async function fetchWithTransientRetry(fetchImpl, url, init, deps = {}) {
   throw lastErr ?? new Error("fetchWithTransientRetry: exhausted");
 }
 
+function internalAuthHeaders() {
+  const token = (process.env.INAPI_AUTH_TOKEN || "").trim();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
 /** POST /api/genaudio; throws on HTTP or ret !== 0. */
 export async function calumaTtsJson(body, deps = {}) {
   const fetchImpl = deps.fetch ?? fetch;
@@ -80,6 +85,7 @@ export async function calumaTtsJson(body, deps = {}) {
       headers: {
         "Content-Type": "application/json",
         Referer: "caluma.ai",
+        ...internalAuthHeaders(),
       },
       body: JSON.stringify(body),
     },
@@ -140,6 +146,7 @@ export async function calumaTranscribeJson(body, deps = {}) {
       headers: {
         "Content-Type": "application/json",
         Referer: "caluma.ai",
+        ...internalAuthHeaders(),
       },
       body: JSON.stringify(body),
     },
