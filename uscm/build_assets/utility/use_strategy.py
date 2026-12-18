@@ -48,7 +48,7 @@ CALUMA_QUOTA_RULES: dict[ModuleType, ModuleQuotaPolicy] = {
         guest=QuotaRule(day_limit=1, month_limit=3, ret_code=RetCode.LOGIN_REQUIRED),
     ),
     ModuleType.VIDEO_CREATE: ModuleQuotaPolicy(
-        logged_in=QuotaRule(day_limit=1, month_limit=2, ret_code=RetCode.FREE_LIMIT_EXCEEDED),
+        logged_in=QuotaRule(day_limit=2, month_limit=4, ret_code=RetCode.FREE_LIMIT_EXCEEDED),
         # 视频生成必须登录
         guest=QuotaRule(day_limit=0, month_limit=0, ret_code=RetCode.LOGIN_REQUIRED),
     ),
