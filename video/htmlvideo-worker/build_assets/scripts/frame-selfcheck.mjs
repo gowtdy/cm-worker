@@ -1185,6 +1185,217 @@ for (const b of html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
       }
     }
   }
+
+  // --- P0-5 (6b249fe8 F5): gsap_fullscreen_overlay_starts_visible ------------
+  // Mirror @hyperframes/lint's gsap_fullscreen_overlay_starts_visible: a full-frame
+  // overlay (`position: absolute|fixed`, `inset: 0` or `top/right/bottom/left: 0`,
+  // opaque background) with GSAP visibility tweens that starts visible before its
+  // first tween covers earlier render frames and fails verify lint Round 1.
+  {
+    const readCssProp = (styleText, prop) => {
+      const esc = prop.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      let val = null;
+      for (const m of String(styleText || "").matchAll(new RegExp(`(?:^|;)\\s*${esc}\\s*:\\s*([^;]+)`, "gi"))) {
+        val = m[1].trim();
+      }
+      return val;
+    };
+    const cssIsZero = (val) => !!val && /^0(?:\.0+)?(?:px|%|vw|vh|cqw|cqh|rem|em)?$/i.test(val.trim());
+    const hasOpaqueBg = (styleText) => {
+      const bg = readCssProp(styleText, "background-color") || readCssProp(styleText, "background");
+      if (!bg) return false;
+      const norm = bg.toLowerCase().replace(/\s+/g, "");
+      if (norm === "transparent" || norm === "none") return false;
+      if (/(?:rgba|hsla)\([^)]*,0(?:\.0+)?\)$/.test(norm)) return false;
+      return true;
+    };
+    const looksFullFrameOverlay = (styleText) => {
+      const pos = (readCssProp(styleText, "position") || "").toLowerCase();
+      if (pos !== "absolute" && pos !== "fixed") return false;
+      const covers = cssIsZero(readCssProp(styleText, "inset")) || (
+        cssIsZero(readCssProp(styleText, "top"))
+        && cssIsZero(readCssProp(styleText, "right"))
+        && cssIsZero(readCssProp(styleText, "bottom"))
+        && cssIsZero(readCssProp(styleText, "left"))
+      );
+      return covers && hasOpaqueBg(styleText);
+    };
+    const styleInitiallyHidden = (styleText) => {
+      const op = readCssProp(styleText, "opacity");
+      if (op !== null && Number(op) === 0) return true;
+      if ((readCssProp(styleText, "visibility") || "").toLowerCase() === "hidden") return true;
+      if ((readCssProp(styleText, "display") || "").toLowerCase() === "none") return true;
+      return false;
+    };
+    const varsHidden = (v) =>
+      /\b(?:opacity|autoAlpha)\s*:\s*0(?:\.0+)?(?![.\d])/.test(v)
+      || /\bvisibility\s*:\s*["']hidden["']/i.test(v)
+      || /\bdisplay\s*:\s*["']none["']/i.test(v);
+    const varsVisible = (v) => {
+      if (/\b(?:opacity|autoAlpha)\s*:\s*(?:0?\.[1-9]\d*|[1-9]\d*(?:\.\d+)?)\b/.test(v)) return true;
+      if (/\bvisibility\s*:\s*["'](?:visible|inherit)["']/i.test(v)) return true;
+      const dm = /\bdisplay\s*:\s*["']([^"']+)["']/i.exec(v);
+      return !!(dm && dm[1].trim().toLowerCase() !== "none");
+    };
+
+    const simpleStyleRules = new Map();
+    for (const cm of allCss.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
+      for (const rawSel of cm[1].split(",")) {
+        const tok = rawSel.trim();
+        if (!/^[#.][A-Za-z0-9_-]+$/.test(tok)) continue;
+        simpleStyleRules.set(tok, `${simpleStyleRules.get(tok) || ""};${cm[2]}`);
+      }
+    }
+
+    const labelTimesOv = new Map();
+    for (const lm of allJs.matchAll(/\b(?:tl|timeline)\.addLabel\s*\(\s*["']([^"']+)["']\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)/g)) {
+      labelTimesOv.set(lm[1], parseFloat(lm[2]));
+    }
+    const resolvePosOv = (raw) => {
+      if (raw == null) return null;
+      const t = String(raw).trim();
+      if (/^[0-9]+(?:\.[0-9]+)?$/.test(t)) return parseFloat(t);
+      const qm = /^["']([^"']+)["']$/.exec(t);
+      if (qm && labelTimesOv.has(qm[1])) return labelTimesOv.get(qm[1]);
+      return null;
+    };
+
+    const varAliases = new Map();
+    for (const vm of allJs.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:Array\.from\s*\(\s*)?document\.getElementById\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+      varAliases.set(vm[1], [`#${vm[2].trim()}`]);
+    }
+    for (const vm of allJs.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:Array\.from\s*\(\s*|\[\s*\.\.\.)?document\.getElementsByClassName\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+      varAliases.set(vm[1], [`.${vm[2].trim()}`]);
+    }
+    for (const vm of allJs.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:Array\.from\s*\(\s*|\[\s*\.\.\.)?document\.querySelector(?:All)?\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+      varAliases.set(vm[1], [...vm[2].matchAll(/[#.][A-Za-z0-9_-]+/g)].map((x) => x[0]));
+    }
+    for (const vm of allJs.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*["']([#.][^"']+)["']/g)) {
+      if (!varAliases.has(vm[1])) {
+        varAliases.set(vm[1], [...vm[2].matchAll(/[#.][A-Za-z0-9_-]+/g)].map((x) => x[0]));
+      }
+    }
+    const expandTokens = (expr) => {
+      const s = String(expr || "").trim();
+      const toks = new Set();
+      if (!s) return toks;
+      const qm = /^(['"`])([\s\S]+)\1$/.exec(s);
+      if (qm) {
+        for (const m of qm[2].matchAll(/[#.][A-Za-z0-9_-]+/g)) toks.add(m[0]);
+        return toks;
+      }
+      if (s.startsWith("[") && s.endsWith("]")) {
+        for (const part of s.slice(1, -1).split(",")) {
+          for (const tk of expandTokens(part)) toks.add(tk);
+        }
+        return toks;
+      }
+      if (/^[A-Za-z_$][\w$]*$/.test(s) && varAliases.has(s)) {
+        for (const tk of varAliases.get(s)) toks.add(tk);
+      }
+      return toks;
+    };
+
+    const visEvents = [];
+    const ovCallRe = /\b(tl|timeline|gsap)\.(set|to|from|fromTo)\s*\(/g;
+    for (const cm of allJs.matchAll(ovCallRe)) {
+      const callee = cm[1];
+      const method = cm[2];
+      let depth = 1;
+      let inStr = null;
+      const args = [];
+      let argStart = cm.index + cm[0].length;
+      for (let i = argStart; i < allJs.length && depth > 0; i++) {
+        const ch = allJs[i];
+        if (inStr) {
+          if (ch === "\\") { i++; continue; }
+          if (ch === inStr) inStr = null;
+          continue;
+        }
+        if (ch === "'" || ch === '"' || ch === "`") inStr = ch;
+        else if (ch === "(" || ch === "{" || ch === "[") depth++;
+        else if (ch === ")" || ch === "}" || ch === "]") {
+          depth--;
+          if (depth === 0) args.push(allJs.slice(argStart, i).trim());
+        } else if (ch === "," && depth === 1) {
+          args.push(allJs.slice(argStart, i).trim());
+          argStart = i + 1;
+        }
+      }
+      if (depth !== 0 || args.length < 2) continue;
+      const toks = expandTokens(args[0]);
+      if (!toks.size) continue;
+      if (method === "fromTo") {
+        if (args.length < 3) continue;
+        const fromV = args[1];
+        const toV = args[2];
+        const pos = args.length >= 4 ? (resolvePosOv(args[3]) ?? 0) : 0;
+        const immFalse = /\bimmediateRender\s*:\s*false\b/.test(toV);
+        if (varsHidden(fromV) && !immFalse) {
+          visEvents.push({ tokens: toks, method: "set", pos: 0, hidden: true, visible: false });
+        }
+        if (varsVisible(toV) || varsHidden(toV)) {
+          visEvents.push({
+            tokens: toks, method, pos,
+            hidden: varsHidden(toV), visible: varsVisible(toV),
+          });
+        }
+      } else {
+        const varsV = args[1];
+        const pos = callee === "gsap" ? 0 : (args.length >= 3 ? (resolvePosOv(args[2]) ?? 0) : 0);
+        const hid = varsHidden(varsV);
+        const vis = (method === "from" && hid) || (method !== "from" && varsVisible(varsV));
+        if (hid || vis) {
+          visEvents.push({
+            tokens: toks, method, pos,
+            hidden: hid && method !== "from", visible: vis,
+          });
+        }
+      }
+    }
+
+    if (visEvents.length) {
+      const reportedOverlay = new Set();
+      for (const tm of tplHtml.matchAll(/<([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*)>/g)) {
+        const attrs = tm[2];
+        const idM = /\bid\s*=\s*["']([^"']+)["']/i.exec(attrs);
+        const clsM = /\bclass\s*=\s*["']([^"']+)["']/i.exec(attrs);
+        const inlineM = /\bstyle\s*=\s*["']([^"']*)["']/i.exec(attrs);
+        const sels = [];
+        if (idM) {
+          const idVal = idM[1].trim();
+          if (idVal === "root") continue;
+          sels.push(`#${idVal}`);
+        }
+        if (clsM) {
+          for (const c of clsM[1].trim().split(/\s+/).filter(Boolean)) sels.push(`.${c}`);
+        }
+        if (!sels.length) continue;
+        const combined = [
+          inlineM ? inlineM[1] : "",
+          ...sels.map((s) => simpleStyleRules.get(s) || ""),
+        ].filter(Boolean).join(";");
+        if (!looksFullFrameOverlay(combined) || styleInitiallyHidden(combined)) continue;
+        const matched = visEvents
+          .filter((ev) => sels.some((s) => ev.tokens.has(s)))
+          .sort((a, b) => a.pos - b.pos);
+        if (!matched.length) continue;
+        if (matched.some((ev) => ev.pos <= 0.05 && ev.hidden)) continue;
+        const firstVisible = matched.find((ev) => ev.visible);
+        if (!firstVisible) continue;
+        const laterHidden = matched.some((ev) => ev.pos >= firstVisible.pos && ev.hidden);
+        if (firstVisible.method !== "from" && !laterHidden && firstVisible.pos <= 0.05) continue;
+        const sel = sels.find((s) => firstVisible.tokens.has(s)) || sels[0];
+        if (reportedOverlay.has(sel)) continue;
+        reportedOverlay.add(sel);
+        if (firstVisible.method === "from") {
+          fail(`full-frame overlay "${sel}" starts visible before GSAP .from() at ${firstVisible.pos.toFixed(2)}s — add \`opacity: 0;\` in CSS and use \`tl.fromTo("${sel}", { autoAlpha: 0 }, { autoAlpha: 1 }, ...)\` instead of \`.from()\` (gsap_fullscreen_overlay_starts_visible)`);
+        } else {
+          fail(`full-frame overlay "${sel}" starts visible before GSAP opacity tween at ${firstVisible.pos.toFixed(2)}s — add \`opacity: 0;\` to "${sel}" in CSS or \`gsap.set("${sel}", { opacity: 0 })\` outside the timeline (gsap_fullscreen_overlay_starts_visible)`);
+        }
+      }
+    }
+  }
 }
 
 // --- warnings (do not gate) --------------------------------------------------
