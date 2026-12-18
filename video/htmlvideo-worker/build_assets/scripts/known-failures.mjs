@@ -681,7 +681,7 @@ export const KNOWN_FAILURES = [
     match: byCode("canvas_overflow"),
     mode: "model",
     prompt: (_ctx, hits) =>
-      `Text extends outside the 1920x1080 composition canvas and is clipped (${where(hits)}): remove \`white-space: nowrap\` from the multi-word sentence/headline container (allow natural wrapping), constrain its \`max-width\` (e.g. \`<= 84cqw\`), and tighten \`font-size\` / horizontal padding so every word fits comfortably inside the canvas. Apply the edit in ONE pass and reply \`fixed <n>\`.`,
+      `Text extends outside the 1920x1080 composition canvas and is clipped (${where(hits)}): remove \`white-space: nowrap\` from the multi-word sentence/headline container (allow natural wrapping), constrain its \`max-width\` (e.g. \`<= 84cqw\`), and tighten \`font-size\` / \`line-height\` / flex gap so every word fits inside the top 83% stage (NEVER shrink \`padding-bottom\` below \`17cqh\` into the bottom caption band, and NEVER add \`data-layout-allow-overflow\`). Apply the edit in ONE pass and reply \`fixed <n>\`.`,
     reason:
       "2026-11-26 (6b082a5be89ed160 F2): `.sentence { white-space: nowrap; font-size: 3.6cqw }` pushed `span.tail` to right=2032px (>1920px), clipping 'all align'. Promoted from info to blocking error.",
   },
