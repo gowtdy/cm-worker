@@ -46,6 +46,13 @@ import os from "node:os";
 import path from "node:path";
 import { KNOWN_FAILURES } from "./known-failures.mjs";
 
+// Align diagnostic (check/snapshot) page.goto budget with render's 60s default.
+// Long compositions (e.g. 18+ frames / ~270s) spend ~6.3s in DOMContentLoaded
+// GSAP timeline priming + ~4.5s under SwiftShader, exceeding the CLI's 10s default.
+if (!process.env.PRODUCER_PAGE_NAVIGATION_TIMEOUT_MS) {
+  process.env.PRODUCER_PAGE_NAVIGATION_TIMEOUT_MS = "60000";
+}
+
 const argv = process.argv.slice(2);
 const vi = argv.indexOf("--videodir");
 const videodir = vi >= 0 && argv[vi + 1] ? path.resolve(argv[vi + 1]) : null;
@@ -269,7 +276,16 @@ function mechanicalGate() {
   return 0;
 }
 
-function visualGate() {
+function runSnapshot(args, { allowRetry = true } = {}) {
+  let snap = run("npx", args, { timeout: 300_000 });
+  if (allowRetry && (snap.error || snap.status !== 0)) {
+    console.error(`verify-all: snapshot attempt 1 failed (${snap.error || `exit ${snap.status}`}) — retrying once`);
+    snap = run("npx", args, { timeout: 300_000 });
+  }
+  return snap;
+}
+
+function visualGate({ allowRetry = true } = {}) {
   /* midpoints → snapshot → pixels. Caller must only invoke after mechanicalGate() === 0. */
   console.log("\n── visual gate (snapshot + pixels) ──");
   const mp = run("node", ["/app/scripts/frame-midpoints.mjs", "--videodir", videodir], { timeout: 30_000 });
@@ -288,10 +304,9 @@ function visualGate() {
       console.log(
         `  incremental dirty snapshot: [${dirtyPlan.dirtyIndices.join(",")}] (${dirtyPlan.dirtyIndices.length}/${dirtyPlan.totalFrames} frames) AT=${dirtyPlan.dirtyAt}`,
       );
-      const snap = run(
-        "npx",
+      const snap = runSnapshot(
         ["hyperframes", "snapshot", videodir, "--at", dirtyPlan.dirtyAt, "--output", tmpDir, "--no-end", "--describe", "false"],
-        { timeout: 300_000 },
+        { allowRetry },
       );
       if (snap.error || snap.status !== 0) {
         console.error(`verify-all: snapshot failed: ${snap.error || combined(snap)}`);
@@ -305,7 +320,10 @@ function visualGate() {
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
     }
   } else {
-    const snap = run("npx", ["hyperframes", "snapshot", videodir, "--at", AT, "--no-end", "--describe", "false"], { timeout: 300_000 });
+    const snap = runSnapshot(
+      ["hyperframes", "snapshot", videodir, "--at", AT, "--no-end", "--describe", "false"],
+      { allowRetry },
+    );
     if (snap.error || snap.status !== 0) {
       console.error(`verify-all: snapshot failed: ${snap.error || combined(snap)}`);
       return 2;
@@ -404,7 +422,7 @@ async function visualGateAsync(signal) {
       if (signal?.aborted) return { status: 2, out, err };
       if (snap.error || snap.status !== 0) {
         err.push(`verify-all: snapshot failed: ${snap.error || combined(snap)}\n`);
-        return { status: 2, out, err };
+        return { status: 2, out, err, snapshotFailed: true };
       }
       if (snap.stdout) out.push(snap.stdout);
       if (snap.stderr) err.push(snap.stderr);
@@ -418,7 +436,7 @@ async function visualGateAsync(signal) {
     if (signal?.aborted) return { status: 2, out, err };
     if (snap.error || snap.status !== 0) {
       err.push(`verify-all: snapshot failed: ${snap.error || combined(snap)}\n`);
-      return { status: 2, out, err };
+      return { status: 2, out, err, snapshotFailed: true };
     }
     if (snap.stdout) out.push(snap.stdout);
     if (snap.stderr) err.push(snap.stderr);
@@ -479,6 +497,10 @@ async function verify() {
   }
 
   const vis = await visPromise;
+  if (vis.snapshotFailed) {
+    console.error("verify-all: parallel snapshot failed — retrying visual gate serially once");
+    return visualGate({ allowRetry: false });
+  }
   for (const s of vis.out) process.stdout.write(s);
   for (const s of vis.err) process.stderr.write(s);
   return vis.status;
