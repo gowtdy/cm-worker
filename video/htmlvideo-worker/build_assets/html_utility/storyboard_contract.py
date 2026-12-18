@@ -136,10 +136,25 @@ def compute_pacing_budget(
     max_units = max(min_units + 10, int(round(target_units * 1.14)))
     gate_min_units = max(12, int(round(target_units * 0.75)))
 
-    # Target ~6.5–7.5s average per frame, clamped to [4, 12]
-    est_frames = duration_s / 6.8
-    min_frames = max(4, min(11, int(round(est_frames - 1.0))))
-    max_frames = max(min_frames + 1, min(12, int(round(est_frames + 1.2))))
+    # Target ~6.5–7.5s average per frame for standard videos (<=90s), clamped to [4, 12].
+    # For long videos (>90s, e.g. 180–300s), scale smoothly at ~12–15s/frame up to 20 frames
+    # (never locking 300s to 12 frames / 25–33s each, and never exploding to 28+ frames).
+    if duration_s <= 90.0:
+        est_frames = duration_s / 6.8
+        min_frames = max(4, min(11, int(round(est_frames - 1.0))))
+        max_frames = max(min_frames + 1, min(12, int(round(est_frames + 1.2))))
+    else:
+        est_frames = max(12.0, duration_s / 14.0)
+        min_frames = max(11, min(18, int(round(est_frames - 1.0))))
+        max_frames = max(min_frames + 1, min(20, int(round(est_frames + 1.0))))
+        # Re-center per-frame spoken budget to match the longer target frame cadence
+        # while capping single-frame spoken length at <=20s equivalent.
+        avg_per_frame = target_units / ((min_frames + max_frames) / 2.0)
+        max_cap_units = int(round(20.0 * rate))
+        per_lo = max(per_lo, min(max_cap_units - 4, int(round(avg_per_frame * 0.80))))
+        per_hi = max(per_lo + 4, min(max_cap_units, int(round(avg_per_frame * 1.15))))
+
+    avg_frame_s = duration_s / ((min_frames + max_frames) / 2.0)
 
     return {
         "duration_s": duration_s,
@@ -148,6 +163,7 @@ def compute_pacing_budget(
         "unit_label": unit_label,
         "min_frames": min_frames,
         "max_frames": max_frames,
+        "avg_frame_s": round(avg_frame_s, 1),
         "target_units": target_units,
         "min_units": min_units,
         "max_units": max_units,
@@ -188,11 +204,16 @@ def format_pacing_budget_block(brief_text: str, vo_mode: str = "") -> str:
     lang = _brief_field(brief_text, "language") or "en"
     voice = _brief_field(brief_text, "voice")
     b = compute_pacing_budget(dur, lang, voice=voice)
+    cadence_note = (
+        "~6–8s avg per frame, one clear job per frame"
+        if dur <= 90.0
+        else f"~{b['avg_frame_s']:.0f}s avg per frame, hard cap ≤20s per frame — never pack 25–30s+ into one frame"
+    )
     return (
         "## Pacing & duration budget (computed from brief length — authoritative)\n\n"
         f"- Target runtime: **{int(round(dur))}s** (effective TTS pace ~{b['rate']} {b['unit_label']}/s incl. frame tail).\n"
         f"- Target frame count: **{b['min_frames']}–{b['max_frames']} total frames** "
-        f"(~6–8s avg per frame, one clear job per frame).\n"
+        f"({cadence_note}).\n"
         f"- Target total spoken length across all `voiceover` lines: **{b['min_units']}–{b['max_units']} {b['unit_label']}** "
         f"(aim ~{b['target_units']} {b['unit_label']}; body frames ~{b['per_frame_min']}–{b['per_frame_max']} {b['unit_label']} each, hook/CTA punchier).\n"
         "- If the source prompt is short (e.g. a single question), reach the budget by unpacking concrete decision criteria, step-by-step checks, or worked contrasts — never repeat filler and never invent fake statistics."
