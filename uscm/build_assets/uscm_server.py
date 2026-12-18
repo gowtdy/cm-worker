@@ -42,7 +42,6 @@ from cmwk_common.credits_policy import (
     is_credits_enabled,
     estimate_tts_credits,
     estimate_sound_credits,
-    estimate_video_intent_credits,
     estimate_video_credits,
     estimate_fixed_module_credits,
 )
@@ -781,7 +780,7 @@ async def video_intent_endpoint(request: Request):
         logger.warning(f'video_intent, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} source:{source} content:{content} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
-    required_credits = estimate_video_intent_credits(domain) if is_credits_enabled(domain) else 0
+    required_credits = estimate_fixed_module_credits(domain, ModuleType.VIDEO_INTENT) if is_credits_enabled(domain) else 0
     ret, msg, login, subscript, credits_cost = await asyncio.to_thread(
         validate_request,
         logger, real_ip, referer, reqid, email, today, uid, ModuleType.VIDEO_INTENT, domain, request,
