@@ -22,6 +22,7 @@ import glob
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -73,8 +74,15 @@ _SOFT_FAIL_CODES = frozenset({
 })
 _SOFT_FAIL_MAX_ERRORS = 3  # HTMLVIDEO_VERIFY_SOFT_FAIL_MAX_ERRORS overrides; 0 disables
 _SOFT_FAIL_MAX_FRAMES = 2  # HTMLVIDEO_VERIFY_SOFT_FAIL_MAX_FRAMES overrides
+_SOFT_FAIL_MAX_CAPTION_FRAMES = 2  # HTMLVIDEO_VERIFY_SOFT_FAIL_MAX_CAPTION_FRAMES overrides; 0 blocks all
 _CAPTION_WORD_SEL_RE = re.compile(r"#caption-word-\d+-\d+|caption-word", re.IGNORECASE)
 DEGRADED_MARKER_FILENAME = os.path.join(SNAPSHOTS_DIR, "verify-degraded.json")
+
+
+def _best_round_rollback_enabled() -> bool:
+    """Whether regressed per-frame edits are reverted to their cleaner pre-round snapshot (P0-6)."""
+    raw = os.environ.get("HTMLVIDEO_VERIFY_BEST_ROUND_ROLLBACK", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
 
 
 def _trunc_retry_max_output(logger: logging.Logger) -> int:
@@ -277,6 +285,8 @@ _FIX_HARD_CONSTRAINTS = """Hard constraints for this fix role (override project 
 - Edit `compositions/**/*.html` only, in ONE batched pass (parallel Edits), then stop.
 - Read each target file (absolute path) at most ONCE, then Edit it (skip Read when the file is already inlined below). Do NOT
   Grep / Glob / list directories or open files the findings do not name.
+- Caption keep-out invariant: the bottom 17% of the 1920x1080 canvas (`y > 896px` / `> 83cqh`) is reserved for root captions — NEVER shrink stage `padding-bottom` below `17cqh` or push elements downward to fix top overflow; tighten font-size, line-height, or flex gap instead.
+- Visual balance when fixing bottom/caption overlap: tighten font-size, line-height, or gap, or center the stage inside a flex container with `padding-bottom: 17cqh` — NEVER shove a centered main stage to `top < 12cqh` (which leaves a hollow mid-canvas gap when taller beats collapse).
 """
 
 _FIX_REPLY = (
@@ -359,6 +369,50 @@ def _fix_prompt_prefix(root_line: str, label: str) -> str:
 _PAREN_GROUP_RE = re.compile(r"(×\d+\s*)?\(([^()\n]*compositions/frames/[^()\n]*)\)")
 _BULLET_LINE_RE = re.compile(r"^\s+-\s+")
 _NUMBERED_RULE_RE = re.compile(r"^ {2}\d+\)\s+")
+_NUMBERED_RULE_TITLE_RE = re.compile(r"^ {2}\d+\)\s+([^—\n]+?)\s+—")
+_ERROR_CODE_LINE_RE = re.compile(r"^\s+✗\s+(?:\[[^\]]+\]\s+)?([a-z][a-z0-9_]+)\b")
+_ELLIPSIS_TRUNC_RE = re.compile(r"…\+\d+")
+_KNOWN_SPECIFIC_RULE_CODES = frozenset({
+    "content_overlap",
+    "text_occluded",
+    "text_not_painted",
+    "contrast_aa_failure",
+    "canvas_overflow",
+    "text_box_overflow",
+    "font_family_without_font_face",
+    "gsap_css_transform_conflict",
+})
+_LOGGER = logging.getLogger(__name__)
+
+
+def _extract_error_codes(lines: list[str]) -> set[str]:
+    """Extract check/lint error codes from `✗` finding lines for one frame."""
+    codes: set[str] = set()
+    for line in lines:
+        m = _ERROR_CODE_LINE_RE.match(line)
+        if m:
+            codes.add(m.group(1))
+    return codes
+
+
+def _rule_matches_codes(line: str, present_codes: set[str] | None) -> bool:
+    """True when a numbered actionable-summary rule owns any code in ``present_codes``."""
+    if not present_codes:
+        return False
+    m = _NUMBERED_RULE_TITLE_RE.match(line)
+    if not m:
+        return False
+    title = m.group(1).strip().lower()
+    if title in present_codes:
+        return True
+    if "overlap" in title and any("overlap" in c for c in present_codes):
+        return True
+    if title in ("other check errors", "other lint errors"):
+        return any(
+            c not in _KNOWN_SPECIFIC_RULE_CODES and "overlap" not in c
+            for c in present_codes
+        )
+    return False
 
 
 def _inline_file_enabled() -> bool:
@@ -408,12 +462,20 @@ def _single_target_frame(scan_text: str) -> str | None:
     return next(iter(found)) if len(found) == 1 else None
 
 
-def _filter_summary_line_for_file(line: str, rel: str) -> tuple[str | None, bool]:
+def _filter_summary_line_for_file(
+    line: str,
+    rel: str,
+    *,
+    keep_if_truncated: bool = False,
+) -> tuple[str | None, bool]:
     """Filter parenthesized `where(...)` file lists in an actionable-summary line
     down to entries for ``rel``.
 
     Returns ``(new_line_or_None, had_frame_refs)``. ``new_line_or_None`` is
-    ``None`` when the line named other frame files and zero entries for ``rel``.
+    ``None`` when the line named other frame files and zero entries for ``rel``
+    (unless ``keep_if_truncated`` is True and the parenthesized list was folded
+    with ``…+N``, in which case sibling refs are replaced with a neutral note so
+    the rule guidance is preserved without leaking sibling filenames).
     """
     had_frame_refs = False
     empty_match = False
@@ -423,6 +485,7 @@ def _filter_summary_line_for_file(line: str, rel: str) -> tuple[str | None, bool
         had_frame_refs = True
         count_prefix = m.group(1) or ""
         inner = m.group(2)
+        has_ellipsis = bool(_ELLIPSIS_TRUNC_RE.search(inner))
         parts = [p.strip() for p in inner.split(";")]
         kept = []
         for p in parts:
@@ -432,6 +495,8 @@ def _filter_summary_line_for_file(line: str, rel: str) -> tuple[str | None, bool
             if not files_in_part or rel in files_in_part:
                 kept.append(p)
         if not kept:
+            if keep_if_truncated and has_ellipsis:
+                return "(see error findings above)"
             empty_match = True
             return m.group(0)
         if count_prefix:
@@ -449,15 +514,25 @@ def _filter_summary_line_for_file(line: str, rel: str) -> tuple[str | None, bool
     return new_line, had_frame_refs
 
 
-def _filter_summary_for_file(tail: str, rel: str) -> str:
+def _filter_summary_for_file(
+    tail: str,
+    rel: str,
+    present_codes: set[str] | None = None,
+) -> str:
     """Filter the shared ``── actionable summary ──`` tail for a single frame
     worker so sibling files never leak into its prompt (2026-11-24 R1 bug:
-    worker 1 edited both 01 and 07, leaving worker 2 confused for 35s)."""
+    worker 1 edited both 01 and 07, leaving worker 2 confused for 35s).
+
+    When ``present_codes`` is provided (P0-2, 6b249fe8), a numbered rule whose
+    ``where(...)`` list was truncated with ``…+N`` is preserved (with sibling
+    filenames stripped) whenever ``rel`` actually carries that error code.
+    """
     if rel == "__other__":
         return tail
     lines = tail.splitlines(keepends=True)
     out: list[str] = []
     skip_until_indent: int | None = None
+    active_rule_matches = False
     for line in lines:
         stripped = line.strip()
         if skip_until_indent is not None:
@@ -465,19 +540,27 @@ def _filter_summary_for_file(tail: str, rel: str) -> str:
                 continue
             skip_until_indent = None
         if _NUMBERED_RULE_RE.match(line):
-            new_line, _ = _filter_summary_line_for_file(line, rel)
+            active_rule_matches = _rule_matches_codes(line, present_codes)
+            new_line, _ = _filter_summary_line_for_file(
+                line, rel, keep_if_truncated=active_rule_matches
+            )
             if new_line is None:
                 skip_until_indent = _indent(line)
+                active_rule_matches = False
                 continue
             out.append(new_line)
             continue
         if _BULLET_LINE_RE.match(line):
-            new_line, _ = _filter_summary_line_for_file(line, rel)
+            new_line, _ = _filter_summary_line_for_file(
+                line, rel, keep_if_truncated=active_rule_matches
+            )
             if new_line is None:
                 continue
             out.append(new_line)
             continue
-        new_line, _ = _filter_summary_line_for_file(line, rel)
+        new_line, _ = _filter_summary_line_for_file(
+            line, rel, keep_if_truncated=active_rule_matches
+        )
         if new_line is None:
             continue
         out.append(new_line)
@@ -486,11 +569,13 @@ def _filter_summary_for_file(tail: str, rel: str) -> str:
 
 _ANTI_SILENCING_REJECTED_NOTE = (
     "[PREVIOUS EDIT REJECTED BY ANTI-SILENCING GUARD] Your prior attempt added "
-    "`data-layout-allow-overlap` / `data-layout-allow-occlusion` without fixing "
-    "`<style>` or `<script>`, and was automatically reverted. You MUST modify CSS "
-    "positioning/spacing or GSAP timeline (e.g. fade covered text out with "
-    "`autoAlpha: 0` when a badge/pill enters) — adding `data-layout-allow-*` alone "
-    "is blocked.\n\n"
+    "`data-layout-allow-overlap` / `data-layout-allow-occlusion` / "
+    "`data-layout-allow-overflow` and was automatically reverted. Adding >=2 "
+    "`data-layout-allow-*` attributes is ALWAYS reverted even if you also modify "
+    "`<style>` or `<script>`, and adding 1 without a `<style>`/`<script>` layout "
+    "fix is also reverted. Do NOT add `data-layout-allow-*` attributes — fix the "
+    "underlying CSS positioning/sizing/spacing or GSAP timeline instead (e.g. fade "
+    "covered text out with `autoAlpha: 0` when a badge/pill enters).\n\n"
 )
 
 
@@ -539,9 +624,12 @@ def _build_fix_prompt(
         if target_file:
             idx = scan_text.find(_ACTIONABLE_HEADER)
             if idx >= 0:
+                present_codes = _extract_error_codes(_error_blocks(scan_text[:idx]))
                 scan_text = (
                     scan_text[:idx]
-                    + _filter_summary_for_file(scan_text[idx:], target_file)
+                    + _filter_summary_for_file(
+                        scan_text[idx:], target_file, present_codes=present_codes
+                    )
                 )
     return _build_fix_prompt_from_fragment(
         scan_text,
@@ -558,8 +646,12 @@ def _split_scan_by_file(scan_text: str) -> tuple[dict[str, str], str]:
     Returns ``(files: dict[rel_path -> fragment], shared_tail)``. Each per-file
     fragment filters ``shared_tail`` to drop sibling-file references so a
     worker never edits another worker's frame. When the scan carries findings
-    in only one file (or cannot be attributed to distinct frame files) the dict
-    is empty and the caller falls back to the whole scan.
+    in only one file (or only unattributed global findings) the dict is empty
+    and the caller falls back to a single serial worker.
+
+    P0-1 (6b249fe8): never emit an ``__other__`` concurrent worker alongside
+    per-frame workers — unattributed summary/global lines are logged and skipped
+    from parallel fan-out so no ghost worker races on sibling HTML files.
     """
     idx = scan_text.find(_ACTIONABLE_HEADER)
     if idx < 0:
@@ -567,25 +659,43 @@ def _split_scan_by_file(scan_text: str) -> tuple[dict[str, str], str]:
     head, tail = scan_text[:idx], scan_text[idx:]
     groups: dict[str, list[str]] = {}
     order: list[str] = []
+    unattributed: list[str] = []
     current: str | None = None
     for line in _error_blocks(head):
         if _ERROR_LINE_RE.match(line):
             m = _FRAME_FILE_RE.search(line)
-            current = m.group(0) if m else "__other__"
-            if current not in groups:
-                groups[current] = []
-                order.append(current)
+            if m:
+                current = m.group(0)
+                if current not in groups:
+                    groups[current] = []
+                    order.append(current)
+            else:
+                current = None
+                unattributed.append(line)
+                continue
         if current is not None:
             groups[current].append(line)
-    # A single (or zero) group is not worth splitting.
+        else:
+            unattributed.append(line)
+    # A single (or zero) concrete frame file is not worth parallel splitting;
+    # global-only scans naturally fall back to one serial worker.
     if len(order) <= 1:
         return {}, scan_text
+    if unattributed:
+        _LOGGER.warning(
+            "verify _split_scan_by_file skipped %d unattributed error line(s) "
+            "instead of spawning a concurrent __other__ worker (sample: %s)",
+            len(unattributed),
+            unattributed[0].strip()[:140],
+        )
     fragments = {
         f: (
             "── error findings ──\n"
             + "\n".join(groups[f])
             + "\n\n"
-            + _filter_summary_for_file(tail, f)
+            + _filter_summary_for_file(
+                tail, f, present_codes=_extract_error_codes(groups[f])
+            )
         )
         for f in order
     }
@@ -980,6 +1090,7 @@ def _apply_model_fix(
     logger: logging.Logger,
     reverted_files: set[str] | None = None,
     visual_baseline: dict[str, str] | None = None,
+    rolled_back_out: list[str] | None = None,
 ) -> tuple[int, str]:
     """Batched model fixes, then rescan. Raises on a zero-edit digest.
 
@@ -993,7 +1104,11 @@ def _apply_model_fix(
     before_digest = _composition_html_digest(project_dir)
     before_snapshot = (
         _snapshot_composition_html(project_dir)
-        if (_reject_blanket_allow_enabled() or _dirty_snapshot_enabled())
+        if (
+            _reject_blanket_allow_enabled()
+            or _dirty_snapshot_enabled()
+            or _best_round_rollback_enabled()
+        )
         else None
     )
     prior_reverted = set(reverted_files or ())
@@ -1051,6 +1166,7 @@ def _apply_model_fix(
         scan_output=scan_output,
         reverted_out=reverted_files,
         visual_baseline=visual_baseline,
+        rolled_back_out=rolled_back_out,
     )
 
 
@@ -1064,8 +1180,9 @@ def _require_changed_and_rescan(
     scan_output: str | None = None,
     reverted_out: set[str] | None = None,
     visual_baseline: dict[str, str] | None = None,
+    rolled_back_out: list[str] | None = None,
 ) -> tuple[int, str]:
-    """Zero-edit guard + anti-silencing diff guard + rescan.
+    """Zero-edit guard + anti-silencing diff guard + rescan + best-round rollback.
 
     If a worker hit ``TRUNCATED_RC`` AFTER writing edits to disk (2026-11-24
     6b05ba2b5d081581), accept the landed edits and rescan instead of throwing
@@ -1116,14 +1233,57 @@ def _require_changed_and_rescan(
             round_no,
             ", ".join(truncated_labels),
         )
+    after_snapshot = _snapshot_composition_html(project_dir)
     dirty = _compute_dirty_frame_indices(
         project_dir,
         visual_baseline if visual_baseline is not None else before_snapshot,
-        _snapshot_composition_html(project_dir),
+        after_snapshot,
     )
     if dirty:
-        return _run_verify(project_dir, logger, dirty_frames=dirty)
-    return _run_verify(project_dir, logger)
+        res_rc, res_output = _run_verify(project_dir, logger, dirty_frames=dirty)
+    else:
+        res_rc, res_output = _run_verify(project_dir, logger)
+
+    if (
+        res_rc == 1
+        and _best_round_rollback_enabled()
+        and before_snapshot is not None
+        and scan_output is not None
+        and classify_scan_failure(scan_output) == "mechanical"
+        and classify_scan_failure(res_output) == "mechanical"
+    ):
+        rolled_back = _rollback_regressed_frames(
+            project_dir,
+            before_snapshot,
+            after_snapshot,
+            scan_output,
+            res_output,
+            round_no,
+            logger,
+        )
+        if rolled_back:
+            if rolled_back_out is not None:
+                for rel in rolled_back:
+                    if rel not in rolled_back_out:
+                        rolled_back_out.append(rel)
+            if _composition_html_digest(project_dir) == before_digest:
+                logger.warning(
+                    "verify best-round rollback restored all modified frame(s) [%s] "
+                    "on round %d — reusing pre-round scan without rescan",
+                    ", ".join(rolled_back),
+                    round_no,
+                )
+                return 1, scan_output
+            post_snapshot = _snapshot_composition_html(project_dir)
+            post_dirty = _compute_dirty_frame_indices(
+                project_dir,
+                visual_baseline if visual_baseline is not None else before_snapshot,
+                post_snapshot,
+            )
+            if post_dirty:
+                return _run_verify(project_dir, logger, dirty_frames=post_dirty)
+            return _run_verify(project_dir, logger)
+    return res_rc, res_output
 
 
 def _apply_visual_fix(
@@ -1163,17 +1323,230 @@ def _env_nonneg_int(name: str, default: int, logger: logging.Logger) -> int:
         return default
 
 
+def _env_optional_nonneg_int(name: str, logger: logging.Logger) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning("invalid %s=%r; ignoring override", name, raw)
+        return None
+
+
+def _project_frame_count(project_dir: str) -> int:
+    """Count mounted frames in ``index.html`` (falling back to ``compositions/frames/*.html``)."""
+    mounted = _mounted_frame_relpaths(project_dir)
+    if mounted:
+        return len(mounted)
+    frames_root = os.path.join(project_dir, FRAMES_DIR)
+    if os.path.isdir(frames_root):
+        try:
+            return sum(1 for name in os.listdir(frames_root) if name.endswith(".html"))
+        except OSError:
+            return 0
+    return 0
+
+
+def _collect_payload_rows(payload: dict) -> list[dict]:
+    rows: list[dict] = []
+    for key in ("designed_overlay", "real_collision", "ambiguous", "non_overlap_errors"):
+        bucket = payload.get(key)
+        if isinstance(bucket, list):
+            for item in bucket:
+                if isinstance(item, dict):
+                    rows.append(item)
+    return rows
+
+
+def _defect_dedup_key(row: dict) -> tuple[str, str, str, bool]:
+    """Return ``(file, non_caption_selector, code, is_caption_keepout)``.
+
+    Collapses per-word caption collisions (e.g. one footer label colliding with
+    26 ``#caption-word-*`` spans) into a single offending frame-element key.
+    """
+    rel = str(row.get("file") or "").strip()
+    code = str(row.get("code") or "").strip()
+    sel = str(row.get("selector") or "").strip()
+    con = str(row.get("container") or "").strip()
+    sel_is_cap = bool(_CAPTION_WORD_SEL_RE.search(sel))
+    con_is_cap = bool(_CAPTION_WORD_SEL_RE.search(con))
+    is_caption = sel_is_cap or con_is_cap
+    if is_caption:
+        if sel_is_cap and not con_is_cap:
+            elem = con or sel
+        elif con_is_cap and not sel_is_cap:
+            elem = sel or con
+        else:
+            elem = sel or con
+    else:
+        elem = sel or con
+    return rel, elem, code, is_caption
+
+
+def _frame_error_scores(payload: dict) -> dict[str, tuple[int, int, int, int, int]]:
+    """Compute per-frame comparable severity tuples for best-round rollback (P0-6).
+
+    Tuple order (higher is strictly worse):
+      ``(fatal_cnt, caption_unique_cnt, caption_raw_cnt, unique_defect_cnt, raw_cnt)``
+
+    Auto-fixable ``designed_overlay`` rows (``autofix_ok=True``) are excluded
+    from regression scoring because ``_auto_fix_overlaps`` resolves them
+    deterministically on the next step.
+    """
+    per_file: dict[str, dict[str, object]] = {}
+    for bucket_name in ("designed_overlay", "real_collision", "ambiguous", "non_overlap_errors"):
+        bucket = payload.get(bucket_name)
+        if not isinstance(bucket, list):
+            continue
+        is_overlap_bucket = bucket_name != "non_overlap_errors"
+        for row in bucket:
+            if not isinstance(row, dict):
+                continue
+            if bucket_name == "designed_overlay" and row.get("autofix_ok") is True:
+                continue
+            rel, elem, code, is_caption = _defect_dedup_key(row)
+            if not rel:
+                continue
+            eff_code = code or ("content_overlap" if is_overlap_bucket else "")
+            entry = per_file.setdefault(
+                rel,
+                {
+                    "fatal": 0,
+                    "cap_keys": set(),
+                    "cap_raw": 0,
+                    "uniq_keys": set(),
+                    "raw": 0,
+                },
+            )
+            section = str(row.get("section") or "").strip().lower()
+            if section == "runtime" or (eff_code and eff_code not in _SOFT_FAIL_CODES):
+                entry["fatal"] = int(entry["fatal"]) + 1
+            if is_caption:
+                entry["cap_keys"].add((elem, eff_code))
+                entry["cap_raw"] = int(entry["cap_raw"]) + 1
+            entry["uniq_keys"].add((elem, eff_code))
+            entry["raw"] = int(entry["raw"]) + 1
+    return {
+        rel: (
+            int(e["fatal"]),
+            len(e["cap_keys"]),
+            int(e["cap_raw"]),
+            len(e["uniq_keys"]),
+            int(e["raw"]),
+        )
+        for rel, e in per_file.items()
+    }
+
+
+def _rollback_regressed_frames(
+    project_dir: str,
+    before_snapshot: dict[str, str],
+    after_snapshot: dict[str, str],
+    before_scan: str,
+    after_scan: str,
+    round_no: int,
+    logger: logging.Logger,
+) -> list[str]:
+    """Revert any frame edited in this round whose post-edit error severity
+    regressed compared to its pre-round scan (P0-6 best-round rollback).
+    """
+    before_payload = parse_findings_payload(before_scan)
+    after_payload = parse_findings_payload(after_scan)
+    if not before_payload or not after_payload:
+        return []
+
+    before_lint = int(before_payload.get("lint_errors") or 0)
+    after_lint = int(after_payload.get("lint_errors") or 0)
+    # Fixing a lint error opens layout check for the first time — never treat
+    # newly-revealed layout findings as a regression of the lint fix.
+    if before_lint > 0 and after_lint < before_lint:
+        return []
+
+    modified = sorted(
+        rel
+        for rel, after_text in after_snapshot.items()
+        if before_snapshot.get(rel) is not None and after_text != before_snapshot[rel]
+    )
+    if not modified:
+        return []
+
+    regressed: list[tuple[str, object, object]] = []
+    if after_lint > before_lint:
+        # Edits introduced new lint error(s): revert modified files referenced
+        # in the lint failure output (or all modified files if unattributed).
+        named = [rel for rel in modified if rel in after_scan]
+        targets = named or modified
+        for rel in targets:
+            regressed.append((rel, f"lint={before_lint}", f"lint={after_lint}"))
+    elif before_lint == 0 and after_lint == 0:
+        before_scores = _frame_error_scores(before_payload)
+        after_scores = _frame_error_scores(after_payload)
+        zero = (0, 0, 0, 0, 0)
+        for rel in modified:
+            b_sc = before_scores.get(rel, zero)
+            a_sc = after_scores.get(rel, zero)
+            if a_sc > b_sc:
+                regressed.append((rel, b_sc, a_sc))
+
+    rolled_back: list[str] = []
+    for rel, b_sc, a_sc in regressed:
+        abs_path = os.path.join(project_dir, rel)
+        try:
+            with open(abs_path, "w", encoding="utf-8") as fh:
+                fh.write(before_snapshot[rel])
+        except OSError as exc:
+            logger.warning("verify best-round rollback failed writing %s: %s", rel, exc)
+            continue
+        rolled_back.append(rel)
+        logger.warning(
+            "VERIFY_BEST_ROUND_ROLLBACK round=%d file=%s before=%s after=%s — "
+            "restored cleaner pre-round snapshot",
+            round_no,
+            rel,
+            b_sc,
+            a_sc,
+        )
+    return rolled_back
+
+
 def evaluate_soft_fail(
     scan_output: str,
-    max_errors: int = _SOFT_FAIL_MAX_ERRORS,
-    max_frames: int = _SOFT_FAIL_MAX_FRAMES,
+    max_errors: int | None = None,
+    max_frames: int | None = None,
+    max_caption_frames: int | None = None,
+    total_frames: int | None = None,
 ) -> tuple[bool, str, list[dict]]:
     """Decide whether a mechanical gate FAIL contains ONLY bounded, non-fatal
-    layout/contrast residuals eligible for a degraded warning pass.
+    layout/contrast residuals eligible for a degraded warning pass (P0-6).
 
-    Returns ``(eligible, detail_or_reason, remaining_rows)``.
+    Deduplicates findings by ``(file, non_caption_selector, code)`` so a single
+    element overlapping many ``#caption-word-*`` tokens counts as 1 defect
+    instead of inflating raw row counts, scales default limits with
+    ``total_frames`` (25% floor at 3 unique defects / 2 frames), and blocks
+    caption-band overlaps only when affected caption frames exceed
+    ``max_caption_frames`` (default 2; ``0`` restores strict blocking).
+
+    Returns ``(eligible, detail_or_reason, unique_remaining_rows)``.
     """
-    if max_errors <= 0 or max_frames <= 0:
+    scale_cap = (
+        math.ceil(total_frames * 0.25)
+        if isinstance(total_frames, int) and total_frames > 0
+        else 0
+    )
+    eff_max_errors = (
+        max_errors if max_errors is not None else max(_SOFT_FAIL_MAX_ERRORS, scale_cap)
+    )
+    eff_max_frames = (
+        max_frames if max_frames is not None else max(_SOFT_FAIL_MAX_FRAMES, scale_cap)
+    )
+    eff_max_caption_frames = (
+        max_caption_frames
+        if max_caption_frames is not None
+        else _SOFT_FAIL_MAX_CAPTION_FRAMES
+    )
+
+    if eff_max_errors <= 0 or eff_max_frames <= 0:
         return False, "disabled", []
     if scan_looks_unactionable(scan_output):
         return False, "unactionable_scan", []
@@ -1196,38 +1569,67 @@ def evaluate_soft_fail(
     if other_cnt > 0 and (not isinstance(non_overlap, list) or len(non_overlap) < other_cnt):
         return False, "other_check_errors_unlisted", []
 
-    rows: list[dict] = []
-    for key in ("designed_overlay", "real_collision", "ambiguous", "non_overlap_errors"):
-        bucket = payload.get(key)
-        if isinstance(bucket, list):
-            for item in bucket:
-                if isinstance(item, dict):
-                    rows.append(item)
-    if not rows:
+    raw_rows = _collect_payload_rows(payload)
+    if not raw_rows:
         return False, "zero_check_rows", []
-    if len(rows) > max_errors:
-        return False, f"too_many_errors={len(rows)}>{max_errors}", []
 
     files: set[str] = set()
-    parts: list[str] = []
-    for row in rows:
+    caption_files: set[str] = set()
+    dedup_order: list[tuple[str, str, str]] = []
+    dedup_map: dict[tuple[str, str, str], dict] = {}
+    for row in raw_rows:
         section = str(row.get("section") or "").strip().lower()
         if section == "runtime":
             return False, "runtime_error", []
         code = str(row.get("code") or "").strip()
         if code not in _SOFT_FAIL_CODES:
             return False, f"fatal_code={code or 'unknown'}", []
-        sel = str(row.get("selector") or "")
-        con = str(row.get("container") or "")
-        if _CAPTION_WORD_SEL_RE.search(sel) or _CAPTION_WORD_SEL_RE.search(con):
-            return False, f"caption_keepout={code}", []
-        rel = str(row.get("file") or "").strip()
+        rel, elem, code, is_caption = _defect_dedup_key(row)
         if rel:
             files.add(rel)
-        parts.append(f"{code}({rel or '?'}:{sel or '?'})")
-    if len(files) > max_frames:
-        return False, f"too_many_frames={len(files)}>{max_frames}", []
-    return True, ", ".join(parts), rows
+            if is_caption:
+                caption_files.add(rel)
+        elif is_caption:
+            caption_files.add("?")
+        key = (rel, elem, code)
+        if key not in dedup_map:
+            rep = dict(row)
+            rep["raw_occurrences"] = 1
+            rep["is_caption_keepout"] = is_caption
+            rep["dedup_selector"] = elem
+            dedup_map[key] = rep
+            dedup_order.append(key)
+        else:
+            dedup_map[key]["raw_occurrences"] = int(dedup_map[key]["raw_occurrences"]) + 1
+            if is_caption:
+                dedup_map[key]["is_caption_keepout"] = True
+
+    if len(caption_files) > eff_max_caption_frames:
+        return (
+            False,
+            f"caption_keepout_frames={len(caption_files)}>{eff_max_caption_frames}",
+            [],
+        )
+
+    unique_rows = [dedup_map[k] for k in dedup_order]
+    if len(unique_rows) > eff_max_errors:
+        return (
+            False,
+            f"too_many_errors={len(unique_rows)}>{eff_max_errors}(raw={len(raw_rows)})",
+            [],
+        )
+    if len(files) > eff_max_frames:
+        return False, f"too_many_frames={len(files)}>{eff_max_frames}", []
+
+    parts: list[str] = []
+    for rep in unique_rows:
+        rel = str(rep.get("file") or "?")
+        elem = str(rep.get("dedup_selector") or rep.get("selector") or "?")
+        code = str(rep.get("code") or "?")
+        occ = int(rep.get("raw_occurrences") or 1)
+        suffix = f"×{occ}" if occ > 1 else ""
+        parts.append(f"{code}({rel}:{elem}){suffix}")
+    return True, ", ".join(parts), unique_rows
 
 
 def _write_degraded_marker(
@@ -1235,14 +1637,29 @@ def _write_degraded_marker(
     trigger: str,
     rows: list[dict],
     logger: logging.Logger,
+    *,
+    total_frames: int = 0,
+    rolled_back_frames: list[str] | None = None,
 ) -> None:
     marker_path = os.path.join(project_dir, DEGRADED_MARKER_FILENAME)
+    frames = sorted({str(r.get("file") or "?") for r in rows})
+    caption_frames = sorted(
+        {str(r.get("file") or "?") for r in rows if r.get("is_caption_keepout")}
+    )
+    raw_count = sum(int(r.get("raw_occurrences") or 1) for r in rows)
+    affected_ratio = round(len(frames) / total_frames, 4) if total_frames > 0 else None
     payload = {
         "status": "degraded_pass",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "trigger": trigger,
         "count": len(rows),
-        "frames": sorted({str(r.get("file") or "?") for r in rows}),
+        "unique_count": len(rows),
+        "raw_count": raw_count,
+        "total_frames": total_frames,
+        "affected_frame_ratio": affected_ratio,
+        "frames": frames,
+        "caption_frames": caption_frames,
+        "rolled_back_frames": list(rolled_back_frames or []),
         "findings": [
             {
                 "file": r.get("file", ""),
@@ -1250,6 +1667,8 @@ def _write_degraded_marker(
                 "section": r.get("section", ""),
                 "selector": r.get("selector", ""),
                 "container": r.get("container", ""),
+                "raw_occurrences": int(r.get("raw_occurrences") or 1),
+                "is_caption_keepout": bool(r.get("is_caption_keepout")),
             }
             for r in rows
         ],
@@ -1267,6 +1686,8 @@ def _try_degraded_pass(
     scan_output: str,
     trigger: str,
     logger: logging.Logger,
+    *,
+    rolled_back_frames: list[str] | None = None,
 ) -> tuple[str | None, int, str]:
     """Attempt a warning-only degraded pass if only bounded non-fatal mechanical
     findings remain AND the visual pixel gate passes.
@@ -1274,35 +1695,60 @@ def _try_degraded_pass(
     Returns ``(contact_sheet_or_None, visual_rc, visual_output)``.
     ``visual_rc == -1`` means the mechanical scan was not eligible for soft-fail.
     """
-    max_errors = _env_nonneg_int(
-        "HTMLVIDEO_VERIFY_SOFT_FAIL_MAX_ERRORS", _SOFT_FAIL_MAX_ERRORS, logger
+    max_errors = _env_optional_nonneg_int("HTMLVIDEO_VERIFY_SOFT_FAIL_MAX_ERRORS", logger)
+    max_frames = _env_optional_nonneg_int("HTMLVIDEO_VERIFY_SOFT_FAIL_MAX_FRAMES", logger)
+    max_caption_frames = _env_optional_nonneg_int(
+        "HTMLVIDEO_VERIFY_SOFT_FAIL_MAX_CAPTION_FRAMES", logger
     )
-    max_frames = _env_nonneg_int(
-        "HTMLVIDEO_VERIFY_SOFT_FAIL_MAX_FRAMES", _SOFT_FAIL_MAX_FRAMES, logger
-    )
+    total_frames = _project_frame_count(project_dir)
     eligible, detail, rows = evaluate_soft_fail(
-        scan_output, max_errors=max_errors, max_frames=max_frames
+        scan_output,
+        max_errors=max_errors,
+        max_frames=max_frames,
+        max_caption_frames=max_caption_frames,
+        total_frames=total_frames or None,
     )
     if not eligible:
         logger.info("verify soft-fail declined (%s): %s", trigger, detail)
         return None, -1, ""
+    raw_count = sum(int(r.get("raw_occurrences") or 1) for r in rows)
     logger.warning(
-        "verify mechanical soft-fail eligible (%s, %d finding(s): %s) — running "
-        "visual gate (--phase visual) to confirm pixels",
+        "verify mechanical soft-fail eligible (%s, %d unique/%d raw finding(s): %s) — "
+        "running visual gate (--phase visual) to confirm pixels",
         trigger,
         len(rows),
+        raw_count,
         detail,
     )
     v_rc, v_out = _run_visual_only(project_dir, logger)
     if v_rc == 0:
         sheet = _validate_verify_outputs(project_dir)
-        _write_degraded_marker(project_dir, trigger, rows, logger)
+        _write_degraded_marker(
+            project_dir,
+            trigger,
+            rows,
+            logger,
+            total_frames=total_frames,
+            rolled_back_frames=rolled_back_frames,
+        )
         frames = sorted({str(r.get("file") or "?") for r in rows})
+        caption_frames = sorted(
+            {str(r.get("file") or "?") for r in rows if r.get("is_caption_keepout")}
+        )
+        ratio = (len(frames) / total_frames) if total_frames > 0 else 0.0
         logger.warning(
-            "VERIFY_DEGRADED_PASS trigger=%s count=%d frames=%s findings=[%s] contact_sheet=%s",
+            "VERIFY_DEGRADED_PASS trigger=%s count=%d unique_count=%d raw_count=%d "
+            "total_frames=%d affected_ratio=%.2f frames=%s caption_frames=%s "
+            "rolled_back=%s findings=[%s] contact_sheet=%s",
             trigger,
             len(rows),
+            len(rows),
+            raw_count,
+            total_frames,
+            ratio,
             ",".join(frames),
+            ",".join(caption_frames) or "-",
+            ",".join(rolled_back_frames or []) or "-",
             detail,
             sheet,
         )
@@ -1362,6 +1808,7 @@ def verify_frame(
     rc, output = _run_verify(project_dir, logger)
     visual_baseline = _snapshot_composition_html(project_dir) if _dirty_snapshot_enabled() else None
     reverted_files: set[str] = set()
+    rolled_back_frames: list[str] = []
     for round_no in range(1, max_fix + 1):
         if rc == 0:
             logger.info(
@@ -1412,6 +1859,7 @@ def verify_frame(
                         project_dir, output, round_no, logger,
                         reverted_files=reverted_files,
                         visual_baseline=visual_baseline,
+                        rolled_back_out=rolled_back_frames,
                     )
                     if (rc == 0 or "VISUAL_GATE:" in output) and _dirty_snapshot_enabled():
                         visual_baseline = _snapshot_composition_html(project_dir)
@@ -1419,7 +1867,11 @@ def verify_frame(
                     msg = str(exc)
                     if "made no changes" in msg or "truncated:" in msg:
                         sheet, v_rc, v_out = _try_degraded_pass(
-                            project_dir, output, f"round_{round_no}_stalled", logger
+                            project_dir,
+                            output,
+                            f"round_{round_no}_stalled",
+                            logger,
+                            rolled_back_frames=rolled_back_frames,
                         )
                         if sheet is not None:
                             return sheet
@@ -1466,7 +1918,11 @@ def verify_frame(
         raise RuntimeError("verify-all infrastructure failure: " + output[-2000:])
     if rc == 1:
         sheet, _v_rc, _v_out = _try_degraded_pass(
-            project_dir, output, f"max_rounds_{max_fix}", logger
+            project_dir,
+            output,
+            f"max_rounds_{max_fix}",
+            logger,
+            rolled_back_frames=rolled_back_frames,
         )
         if sheet is not None:
             return sheet
