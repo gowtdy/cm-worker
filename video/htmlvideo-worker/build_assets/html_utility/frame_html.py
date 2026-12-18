@@ -349,20 +349,19 @@ HEDGE_MAX_OUTPUT_ENV = "HTMLVIDEO_FRAME_HTML_HEDGE_MAX_OUTPUT"
 MAX_HEDGES_ENV = "HTMLVIDEO_FRAME_HTML_MAX_HEDGES"
 HEDGE_EFFORT_ENV = "HTMLVIDEO_FRAME_HTML_HEDGE_EFFORT"
 SLIM_KEEP_SNIPPETS_ENV = "HTMLVIDEO_FRAME_HTML_SLIM_KEEP_SNIPPETS"
-DEFAULT_HEDGE_AFTER = 110
+DEFAULT_HEDGE_AFTER = 80
 DEFAULT_MAX_HEDGES = 9
 DEFAULT_HEDGE_EFFORT = "low"
 HEDGE_POLL_SECONDS = 5
 HEDGE_DIR = os.path.join(".hyperframes", "hedge")
-# Cross-frame prefix KV cache warm-up + launch stagger (6b0edeb0 P0-3 + 6b0fc5df P1-1):
-# give frame #1 a 3.5s head-start (~0.9s CLI startup + ~1.2s gateway prefill), then
-# stagger subsequent launches by 0.35s so 8 siblings do not hit Qianfan in a 60ms
-# burst and overflow to un-warmed backend replicas.
+# Cross-frame prefix KV cache warm-up + launch stagger (2026-12-16 P1-2):
+# CLI cold startup takes ~1.2-1.5s before sending HTTP; 4.8s head-start gives
+# Qianfan ~3.3s for Prefill + KV commit, then 0.45s stagger prevents sibling bursts.
 FRAME_HTML_WARMUP_ENV = "HTMLVIDEO_FRAME_HTML_WARMUP_SECONDS"
 PREFIX_WARMUP_ENV = "HTMLVIDEO_PREFIX_WARMUP_SECONDS"
 FRAME_HTML_STAGGER_ENV = "HTMLVIDEO_FRAME_HTML_STAGGER_SECONDS"
-DEFAULT_PREFIX_WARMUP_SECONDS = 3.5
-DEFAULT_LAUNCH_STAGGER_SECONDS = 0.35
+DEFAULT_PREFIX_WARMUP_SECONDS = 4.8
+DEFAULT_LAUNCH_STAGGER_SECONDS = 0.45
 # A hedge races a stripped minimal-motion fallback at low effort, bounded to
 # 32000 output cap / 240s so 22k+ thinking does not trigger mid-output splits
 # or edge timeouts (6b0edeb0 P0-2). Rollback: HTMLVIDEO_FRAME_HTML_HEDGE_MAX_OUTPUT=24000.
@@ -774,8 +773,113 @@ _BLOCK_ARIA_HIDDEN_RE = re.compile(
 )
 _STAGE_CARD_RULE_RE = re.compile(r"(#stage-card\s*\{)([^{}]+)(\})", re.IGNORECASE)
 _BG_DECL_RE = re.compile(r"(?:^|(?<=;))\s*background(?:-color)?\s*:[^;]+;?", re.IGNORECASE)
+_COLOR_DECL_RE = re.compile(r"(?:^|(?<=;))\s*color\s*:([^;]+);?", re.IGNORECASE)
+_BORDER_COLOR_DECL_RE = re.compile(r"(?:^|(?<=;))\s*border-color\s*:([^;]+);?", re.IGNORECASE)
+_HEX_COLOR_RE = re.compile(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b")
+_RGBA_COLOR_RE = re.compile(r"rgba?\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)", re.IGNORECASE)
 _HF_RUNTIME_BLOCK_RE = re.compile(r"/\*\s*hf-runtime-start\s*\*/[\s\S]*?/\*\s*hf-runtime-end\s*\*/")
 _SIMPLE_QUOTED_SEL_RE = re.compile(r"^(['\"])([#.][A-Za-z0-9_.\s#-]+)\1$")
+_GSAP_SINGLE_SEL_RE = re.compile(
+    r"(\b(?:tl|timeline|gsap)\.(?:to|from|fromTo|set)\s*\(\s*)(['\"])([#.])([A-Za-z_-][A-Za-z0-9_-]*)\2"
+)
+_GSAP_ARRAY_SEL_RE = re.compile(
+    r"(\b(?:tl|timeline|gsap)\.(?:to|from|fromTo|set)\s*\(\s*\[)([^\]]+)(\])"
+)
+_GSAP_QUOTED_SINGLE_TOKEN_RE = re.compile(r"(['\"])([#.])([A-Za-z_-][A-Za-z0-9_-]*)\1")
+_ADD_LABEL_RE = re.compile(
+    r"\b(?:tl|timeline)\.addLabel\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)"
+)
+_ANY_GSAP_CALL_RE = re.compile(
+    r"\b(?:tl|timeline|gsap)\.(to|from|fromTo|set)\s*\("
+)
+
+
+def _color_luminance(val: str) -> float | None:
+    """Return approximate sRGB luminance [0..1] for hex/rgb/white/black, or None."""
+    if not val:
+        return None
+    low = val.strip().lower()
+    if low == "white":
+        return 1.0
+    if low == "black":
+        return 0.0
+    hm = _HEX_COLOR_RE.search(low)
+    if hm:
+        h = hm.group(1)
+        if len(h) == 3:
+            r, g, b = (int(c * 2, 16) for c in h)
+        else:
+            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    rm = _RGBA_COLOR_RE.search(low)
+    if rm:
+        r, g, b = int(rm.group(1)), int(rm.group(2)), int(rm.group(3))
+        return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    return None
+
+
+def _fix_swapped_id_class_selectors(html: str) -> tuple[str, int]:
+    """Deterministically fix swapped `#foo` / `.foo` single selectors in GSAP calls
+    when the target exists in `<template>` DOM under the opposite prefix
+    (2026-12-16 P0-3, fixes Run 4 F3 `#t03-wall-empty` vs `.t03-wall-empty`).
+    """
+    tpl_body = _STYLE_BLOCK_RE.sub(" ", html)
+    tpl_body = _INLINE_SCRIPT_BLOCK_RE.sub(" ", tpl_body)
+    tpl_body = re.sub(r"<!--[\s\S]*?-->", " ", tpl_body)
+    dom_ids = {m.group(1).strip() for m in re.finditer(r'\bid\s*=\s*["\']([^"\']+)["\']', tpl_body, re.I)}
+    dom_classes: set[str] = set()
+    for cm in re.finditer(r'\bclass\s*=\s*["\']([^"\']+)["\']', tpl_body, re.I):
+        for cls in cm.group(1).split():
+            if cls:
+                dom_classes.add(cls)
+    if not dom_ids and not dom_classes:
+        return html, 0
+
+    count = 0
+
+    def _swap_tok(prefix: str, name: str) -> str | None:
+        if prefix == "#" and name not in dom_ids and name in dom_classes:
+            return "."
+        if prefix == "." and name not in dom_classes and name in dom_ids:
+            return "#"
+        return None
+
+    def _fix_script(m):
+        nonlocal count
+        open_tag, body, close_tag = m.group(1), m.group(2), m.group(3)
+        rt_spans = [(rm.start(), rm.end()) for rm in _HF_RUNTIME_BLOCK_RE.finditer(body)]
+        in_rt = lambda pos: any(a <= pos < b for a, b in rt_spans)
+
+        def _rep_single(sm):
+            nonlocal count
+            if in_rt(sm.start()):
+                return sm.group(0)
+            swapped = _swap_tok(sm.group(3), sm.group(4))
+            if not swapped:
+                return sm.group(0)
+            count += 1
+            return f"{sm.group(1)}{sm.group(2)}{swapped}{sm.group(4)}{sm.group(2)}"
+
+        def _rep_array(am):
+            nonlocal count
+            if in_rt(am.start()):
+                return am.group(0)
+
+            def _rep_item(im):
+                nonlocal count
+                swapped = _swap_tok(im.group(2), im.group(3))
+                if not swapped:
+                    return im.group(0)
+                count += 1
+                return f"{im.group(1)}{swapped}{im.group(3)}{im.group(1)}"
+
+            return am.group(1) + _GSAP_QUOTED_SINGLE_TOKEN_RE.sub(_rep_item, am.group(2)) + am.group(3)
+
+        new_body = _GSAP_SINGLE_SEL_RE.sub(_rep_single, body)
+        new_body = _GSAP_ARRAY_SEL_RE.sub(_rep_array, new_body)
+        return open_tag + new_body + close_tag
+
+    return _INLINE_SCRIPT_BLOCK_RE.sub(_fix_script, html), count
 
 
 def _strip_container_aria_hidden(html: str) -> tuple[str, int]:
@@ -804,29 +908,49 @@ def _strip_container_aria_hidden(html: str) -> tuple[str, int]:
 def _lock_stage_card_background(html: str) -> tuple[str, int]:
     """Prevent worker CSS from overriding the skeleton `#stage-card` background
     color (fixes F7 background flash and 2.58:1 contrast drop in 6b0fc5df).
+
+    P0-4 (2026-12-16, Run 2 F3): when stripping a dark background override
+    (luminance < 0.25) on a light skeleton `#stage-card`, ALSO strip light
+    `color:` / `border-color:` declarations in that same rule block so we never
+    leave `#FAF9F5 on #FAF9F5` white-on-white invisible text.
     """
     if not re.search(r'\bid\s*=\s*["\']stage-card["\']', html, re.IGNORECASE):
         return html, 0
     seen_first_bg = False
+    first_bg_lum: float | None = None
     count = 0
 
     def _fix_style(m):
-        nonlocal seen_first_bg, count
+        nonlocal seen_first_bg, first_bg_lum, count
         open_tag, body, close_tag = m.group(1), m.group(2), m.group(3)
 
         def _rule_rep(rm):
-            nonlocal seen_first_bg, count
+            nonlocal seen_first_bg, first_bg_lum, count
             head, decls, tail = rm.group(1), rm.group(2), rm.group(3)
-            has_bg = bool(_BG_DECL_RE.search(decls))
+            bg_m = _BG_DECL_RE.search(decls)
             if not seen_first_bg:
-                if has_bg:
+                if bg_m:
                     seen_first_bg = True
+                    first_bg_lum = _color_luminance(bg_m.group(0))
                 return rm.group(0)
-            if not has_bg:
+            if not bg_m:
                 return rm.group(0)
+            override_lum = _color_luminance(bg_m.group(0))
             cleaned = _BG_DECL_RE.sub("", decls)
             if cleaned == decls:
                 return rm.group(0)
+            # If we stripped a dark background override on a light (or unknown-light)
+            # skeleton card, strip paired light foreground/border overrides too.
+            skeleton_is_light = first_bg_lum is None or first_bg_lum >= 0.5
+            if skeleton_is_light and override_lum is not None and override_lum < 0.25:
+                def _strip_light_prop(pm):
+                    lum = _color_luminance(pm.group(1))
+                    if lum is not None and lum > 0.65:
+                        return ""
+                    return pm.group(0)
+
+                cleaned = _COLOR_DECL_RE.sub(_strip_light_prop, cleaned)
+                cleaned = _BORDER_COLOR_DECL_RE.sub(_strip_light_prop, cleaned)
             count += 1
             return head + cleaned + tail
 
@@ -924,6 +1048,62 @@ def _fix_delayed_visible_fromto(html: str) -> tuple[str, int]:
             if re.search(r"\b(?:autoAlpha|opacity)\s*:\s*0(?:\.0+)?(?![.\d])", args[1][2]):
                 hidden_from.add(args[0][2].strip())
 
+        label_times = {lm.group(1): float(lm.group(2)) for lm in _ADD_LABEL_RE.finditer(body)}
+
+        def _resolve_pos(raw: str) -> float | None:
+            t = raw.strip()
+            if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", t):
+                return float(t)
+            qm = re.fullmatch(r"['\"]([^'\"]+)['\"]", t)
+            if qm and qm.group(1) in label_times:
+                return label_times[qm.group(1)]
+            return None
+
+        def _has_earlier_tween(sel: str, before_pos: float, call_start: int) -> bool:
+            esc = re.escape(sel.strip())
+            sel_re = re.compile(rf"['\"][^'\"]*(?:^|[^A-Za-z0-9_-]){esc}(?![A-Za-z0-9_-])[^'\"]*['\"]")
+            for cm in _ANY_GSAP_CALL_RE.finditer(body):
+                if cm.start() == call_start or in_rt(cm.start()):
+                    continue
+                d = 1
+                s_q: str | None = None
+                c_args: list[str] = []
+                c_start = cm.end()
+                j = cm.end()
+                while j < len(body) and d > 0:
+                    c = body[j]
+                    if s_q:
+                        if c == "\\":
+                            j += 2
+                            continue
+                        if c == s_q:
+                            s_q = None
+                        j += 1
+                        continue
+                    if c in ("'", '"', "`"):
+                        s_q = c
+                    elif c in ("(", "{", "["):
+                        d += 1
+                    elif c in (")", "}", "]"):
+                        d -= 1
+                        if d == 0:
+                            c_args.append(body[c_start:j].strip())
+                            break
+                    elif c == "," and d == 1:
+                        c_args.append(body[c_start:j].strip())
+                        c_start = j + 1
+                    j += 1
+                if d != 0 or len(c_args) < 2:
+                    continue
+                if not sel_re.search(c_args[0]):
+                    continue
+                pos_idx = 3 if cm.group(1) == "fromTo" else 2
+                if len(c_args) > pos_idx:
+                    p_val = _resolve_pos(c_args[pos_idx])
+                    if p_val is not None and 0.0 < p_val < before_pos - 1e-6:
+                        return True
+            return False
+
         edits: list[tuple[int, int, str]] = []
         need_hide: list[tuple[int, str, str]] = []
         added_hide_sels: set[str] = set()
@@ -931,7 +1111,26 @@ def _fix_delayed_visible_fromto(html: str) -> tuple[str, int]:
             t_arg, from_arg, to_arg, pos_arg = (a[2] for a in args)
             if _ZERO_POS_RE.match(pos_arg.strip()):
                 continue
+            has_imm_false = bool(re.search(r"\bimmediateRender\s*:\s*false\b", to_arg))
             if "immediateRender" in from_arg or "immediateRender" in to_arg:
+                # P0-3 (2026-12-16, Run 1 F5 & Run 4 F3): worker explicitly wrote
+                # `tl.fromTo(sel, { autoAlpha: 0 }, { ..., immediateRender: false }, pos)`
+                # at pos > 0.15s but forgot to hide `sel` in CSS or at t=0.
+                pos_val = _resolve_pos(pos_arg)
+                from_hidden = bool(re.search(r"\b(?:autoAlpha|opacity)\s*:\s*0(?:\.0+)?(?![.\d])", from_arg))
+                if has_imm_false and from_hidden and pos_val is not None and pos_val > 0.15:
+                    sm = _SIMPLE_QUOTED_SEL_RE.match(t_arg.strip())
+                    if sm:
+                        sel = sm.group(2).strip()
+                        if (
+                            sel not in added_hide_sels
+                            and not _is_hidden_css(sel)
+                            and not _is_hidden_js_zero(body, sel)
+                            and not _has_earlier_tween(sel, pos_val, fm.start())
+                        ):
+                            added_hide_sels.add(sel)
+                            need_hide.append((fm.start(), fm.group(1), t_arg.strip()))
+                            count += 1
                 continue
             a_m = re.search(r"\b(?:autoAlpha|opacity)\s*:\s*(0?\.[1-9]\d*|1(?:\.0+)?)\b", from_arg)
             if not a_m:
@@ -960,7 +1159,7 @@ def _fix_delayed_visible_fromto(html: str) -> tuple[str, int]:
                     added_hide_sels.add(sel)
                     need_hide.append((fm.start(), fm.group(1), t_arg.strip()))
 
-        if not edits:
+        if not edits and not need_hide:
             return m.group(0)
         # Apply edits from right to left so offsets stay valid
         new_body = body
@@ -994,6 +1193,9 @@ def _normalize_frame_html(html: str) -> tuple[str, list[str]]:
     out, n_aria = _strip_container_aria_hidden(out)
     if n_aria:
         notes.append(f"container-aria-hidden-strip={n_aria}")
+    out, n_swapped = _fix_swapped_id_class_selectors(out)
+    if n_swapped:
+        notes.append(f"swapped-id-class={n_swapped}")
     out, n_delayed = _fix_delayed_visible_fromto(out)
     if n_delayed:
         notes.append(f"delayed-fromto-imm-false={n_delayed}")
@@ -1836,6 +2038,16 @@ def _build_frame_html_driver_pipeline(project_dir, logger):
                 kw["timeout"] = HEDGE_TIMEOUT
             elif note:
                 prompt += _redispatch_suffix(note, text_out=use_text_out)
+                # P0-3 (2026-12-16): mechanical self-check retries (non-truncation,
+                # non-timeout) only fix a single mechanical lint error — drop effort
+                # to low for fast 12-18s turnaround unless caller pinned an effort.
+                if (
+                    mode == "normal"
+                    and attempt_no >= 2
+                    and prev_rc == 0
+                    and "CLAUDE_CODE_EFFORT_LEVEL" not in base_env
+                ):
+                    extra_env["CLAUDE_CODE_EFFORT_LEVEL"] = "low"
             if mode not in ("degraded", "hedge") and prev_rc == TRUNCATED_RC:
                 extra_env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = _trunc_retry_cap(base_env)
         if phased:

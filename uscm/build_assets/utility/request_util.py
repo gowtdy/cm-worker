@@ -3,6 +3,7 @@ import logging
 import time
 import hmac
 import datetime
+import ipaddress
 import os
 import random
 
@@ -36,6 +37,7 @@ from config.video_config import (
 from utility.auth_session import authenticate_request
 from utility.allused_voicemodels import get_common_model
 from cmwk_common.credits_policy import normalize_domain
+from cmwk_common.internal_auth import check_internal_auth, get_inapi_auth_token
 from cmwk_common.module_enum import ModuleType, SubscriptionStatus, TaskStatus
 from cmwk_common.ret_code import RetCode
 from cmwk_common.task_payload import dispatch
@@ -70,7 +72,7 @@ def get_real_ip(request: Request):
     return real_ip
 
 async def parse_json_body(request: Request, logger: logging.Logger = None):
-    """解析 JSON body。空 body 或非法 JSON 返回 (None, err_dict)，成功返回 (obj, None)。"""
+    """解析 JSON body。空 body、非法 JSON 或非 JSON 对象返回 (None, err_dict)，成功返回 (dict, None)。"""
     try:
         body = await request.body()
         if not body or not body.strip():
@@ -82,8 +84,16 @@ async def parse_json_body(request: Request, logger: logging.Logger = None):
                     f'content_length:{request.headers.get("content-length")}'
                 )
             return None, gen_res_dict(1, 'empty request body')
-        return json.loads(body), None
-    except json.JSONDecodeError as e:
+        parsed = json.loads(body)
+        if not isinstance(parsed, dict):
+            if logger:
+                logger.warning(
+                    f'non-object json body path:{request.url.path} type:{type(parsed).__name__} '
+                    f'real_ip:{get_real_ip(request)}'
+                )
+            return None, gen_res_dict(1, 'invalid json body: expected object')
+        return parsed, None
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
         if logger:
             logger.warning(
                 f'invalid json body path:{request.url.path} err:{e} '
@@ -92,6 +102,71 @@ async def parse_json_body(request: Request, logger: logging.Logger = None):
                 f'content_length:{request.headers.get("content-length")}'
             )
         return None, gen_res_dict(1, 'invalid json body')
+
+
+def get_str(data: dict, key: str, default: str = "") -> str:
+    """安全读取 JSON dict 中的字符串字段；None 返回 default，数字转 str，dict/list/bool 返回空串。"""
+    if not isinstance(data, dict):
+        return default
+    val = data.get(key)
+    if val is None:
+        return default
+    if isinstance(val, str):
+        return val
+    if isinstance(val, bool):
+        return ""
+    if isinstance(val, (int, float)):
+        return str(val)
+    return ""
+
+
+_TRUSTED_INTERNAL_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_private_or_loopback_ip(ip_str: str) -> bool:
+    """仅匹配回环与 RFC1918/ULA 局域网网段（排除 100.64.0.0/10 CGNAT 与文档保留网段）。"""
+    try:
+        addr = ipaddress.ip_address(ip_str.strip())
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return any(addr in net for net in _TRUSTED_INTERNAL_NETWORKS)
+    except ValueError:
+        return False
+
+
+def is_trusted_internal_request(
+    request: Request | None,
+    real_ip: str = "",
+    logger: logging.Logger = None,
+) -> bool:
+    """校验内部免鉴权账号（如 VIDEO_TTS_TRANSCRIBE）调用方是否可信：
+    1. 非 HTTP 直接调用（request is None，如单测）放行；
+    2. 配置了 INAPI_AUTH_TOKEN 且请求携带有效 Authorization: Bearer <token> 放行；
+    3. 来源链路全部为私网/回环 IP（局域网内部服务互调）放行；
+    其余公网未授权请求一律拒绝。
+    """
+    if request is None:
+        return True
+
+    expected_token = get_inapi_auth_token()
+    if expected_token and check_internal_auth(request, expected_token=expected_token, logger=logger) is None:
+        return True
+
+    if real_ip and real_ip.strip():
+        hops = [part.strip() for part in real_ip.split(",") if part.strip()]
+        return bool(hops) and all(_is_private_or_loopback_ip(hop) for hop in hops)
+
+    client_host = getattr(getattr(request, "client", None), "host", "") or ""
+    if client_host:
+        return _is_private_or_loopback_ip(client_host)
+    return False
 
 def parse_uid(raw_uid) -> str:
     """将请求中的 uid 规范化为字符串（兼容 int / str / None；未传、空串或 0 统一为空串）。"""
@@ -138,12 +213,23 @@ def validate_request(
     if domain not in ALLOWED_DOMAINS:
         ret = RetCode.ERROR
         msg = f'domain is invalid, reqid:{reqid}!'
-        logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} refer:{referer}, msg: {msg}')
+        logger.warning(
+            f'reqid:{reqid} ip:{real_ip} email:{email} userid:{userid} domain:{domain!r} '
+            f'module:{module} ret:{ret} refer:{referer}, msg: {msg}'
+        )
         return ret, msg, login, subscript, 0
 
     if domain == "caluma.ai":
         email = email.strip() if isinstance(email, str) else str(email or "").strip()
         if module == ModuleType.TRANSCRIBE and email == VIDEO_TTS_TRANSCRIBE:
+            if not is_trusted_internal_request(request, real_ip, logger=logger):
+                ret = RetCode.LOGIN_EXPIRED
+                msg = RetCode.LOGIN_EXPIRED.default_msg
+                logger.warning(
+                    f'reqid:{reqid} ip:{real_ip} email:{email} userid:{userid} domain:{domain!r} '
+                    f'module:{module} ret:{ret} untrusted internal transcribe caller rejected'
+                )
+                return ret, msg, 0, SubscriptionStatus.UNSUBSCRIBED, 0
             return RetCode.OK, RetCode.OK.default_msg, 0, SubscriptionStatus.UNSUBSCRIBED, 0
 
         if email:
@@ -153,7 +239,10 @@ def validate_request(
                 # 登录已过期，请重新登录
                 ret = RetCode.LOGIN_EXPIRED
                 msg = RetCode.LOGIN_EXPIRED.default_msg
-                logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} reason:{reason}, msg: {msg}, session:{session}')
+                logger.warning(
+                    f'reqid:{reqid} ip:{real_ip} email:{email} userid:{userid} domain:{domain!r} '
+                    f'module:{module} ret:{ret} reason:{reason}, msg: {msg}, session:{session}'
+                )
                 return ret, msg, 0, SubscriptionStatus.UNSUBSCRIBED, 0
 
             login = 1
@@ -163,14 +252,16 @@ def validate_request(
                 try:
                     subscript = int(user_info.get("user_subscript", SubscriptionStatus.UNSUBSCRIBED))
                 except (TypeError, ValueError):
-                    logger.warning(f'reqid:{reqid} email:{email} domain:{domain!r} '
-                        f'fetch_userinfo failed ret:{ret_ui} msg:{msg_ui}, user_info:{user_info}')
+                    logger.warning(
+                        f'reqid:{reqid} ip:{real_ip} email:{email} userid:{userid} domain:{domain!r} '
+                        f'module:{module} parse user_subscript failed ret:{ret_ui} msg:{msg_ui}, user_info:{user_info}'
+                    )
                     subscript = SubscriptionStatus.UNSUBSCRIBED
                 remaining_credits = extract_remaining_credits(user_info)
             else:
                 logger.warning(
-                    f'reqid:{reqid} email:{email} domain:{domain!r} '
-                    f'fetch_userinfo failed ret:{ret_ui} msg:{msg_ui}'
+                    f'reqid:{reqid} ip:{real_ip} email:{email} userid:{userid} domain:{domain!r} '
+                    f'module:{module} fetch_userinfo failed ret:{ret_ui} msg:{msg_ui}'
                 )
 
             # 订阅有效期内额度已耗尽（101）：不再回退免费次数，避免“剩0分免费用、剩少量分反而报错”的倒挂
@@ -178,8 +269,8 @@ def validate_request(
                 ret = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED
                 msg = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED.default_msg
                 logger.warning(
-                    f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} '
-                    f'subscript:{subscript} required_credits:{required_credits} msg:{msg}'
+                    f'reqid:{reqid} ip:{real_ip} email:{email} userid:{userid} domain:{domain!r} '
+                    f'module:{module} subscript:{subscript} required_credits:{required_credits} ret:{ret} msg:{msg}'
                 )
                 return ret, msg, login, subscript, 0
 
@@ -189,8 +280,9 @@ def validate_request(
                     ret = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED
                     msg = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED.default_msg
                     logger.warning(
-                        f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} '
-                        f'remaining_credits:{remaining_credits} < required_credits:{required_credits} msg:{msg}'
+                        f'reqid:{reqid} ip:{real_ip} email:{email} userid:{userid} domain:{domain!r} '
+                        f'module:{module} subscript:{subscript} remaining_credits:{remaining_credits} < '
+                        f'required_credits:{required_credits} ret:{ret} msg:{msg}'
                     )
                     return ret, msg, login, subscript, 0
                 return RetCode.OK, RetCode.OK.default_msg, login, subscript, required_credits
@@ -210,7 +302,11 @@ def validate_request(
                 ret = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED
                 msg = RetCode.SUBSCRIPTION_LIMIT_EXCEEDED.default_msg
 
-            logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} reason:{reason}, msg: {msg}, session:{session}')
+            logger.warning(
+                f'reqid:{reqid} ip:{real_ip} email:{email} userid:{userid} domain:{domain!r} '
+                f'module:{module} subscript:{subscript} day_count:{day_count} month_count:{month_count} '
+                f'ret:{ret} reason:{reason}, msg: {msg}, session:{session}'
+            )
             return ret, msg, login, subscript, 0
 
         # 未传入 email（游客）：按未登录额度校验，credits_cost 恒为 0
@@ -218,12 +314,19 @@ def validate_request(
         logger.debug(f'11 reqid:{reqid} ip:{real_ip} email:{email} domain:{domain} day_count:{day_count} month_count:{month_count}')
         ret, msg = can_use_service(domain, module, False, day_count, month_count)
         if ret != RetCode.OK:
-            logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} msg: {msg}')
+            logger.warning(
+                f'reqid:{reqid} ip:{real_ip} userid:{userid} domain:{domain!r} '
+                f'module:{module} day_count:{day_count} month_count:{month_count} '
+                f'ret:{ret} msg: {msg}'
+            )
         return ret, msg, login, subscript, 0
     else:
         ret = RetCode.ERROR
         msg = f'domain is unsupported, reqid:{reqid}!'
-        logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email} domain:{domain!r} refer:{referer}, msg: {msg}')
+        logger.warning(
+            f'reqid:{reqid} ip:{real_ip} email:{email} userid:{userid} domain:{domain!r} '
+            f'module:{module} ret:{ret} refer:{referer}, msg: {msg}'
+        )
         return ret, msg, login, subscript, 0
 
 
@@ -250,9 +353,9 @@ def submit_and_dispatch_task(
     )
     if ret != RetCode.OK:
         logger.error(
-            f'reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} '
-            f'uid:{uid} email:{email} credits_cost:{credits_cost} '
-            f'post_generate_add failed ret:{ret} msg:{msg}'
+            f'reqid:{reqid} domain:{domain} module:{module} task_cmd:{task_cmd} '
+            f'first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} '
+            f'credits_cost:{credits_cost} post_generate_add failed ret:{ret} msg:{msg}'
         )
         return ret, msg, add_detail
 
@@ -261,15 +364,17 @@ def submit_and_dispatch_task(
     except Exception as exc:
         err_msg = f'dispatch failed: {exc}'
         logger.error(
-            f'reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} '
-            f'uid:{uid} email:{email} credits_cost:{credits_cost} {err_msg}'
+            f'reqid:{reqid} domain:{domain} module:{module} task_cmd:{task_cmd} '
+            f'first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} '
+            f'credits_cost:{credits_cost} {err_msg}'
         )
         upd_ret, upd_msg = update_task_status(
             logger, reqid, domain, TaskStatus.FAILED, payload_msg=err_msg,
         )
         if upd_ret != 0:
             logger.critical(
-                f'reqid:{reqid} domain:{domain} email:{email} credits_cost:{credits_cost} '
+                f'reqid:{reqid} domain:{domain} module:{module} task_cmd:{task_cmd} '
+                f'uid:{uid} email:{email} credits_cost:{credits_cost} upd_ret:{upd_ret} '
                 f'rollback update_task_status after dispatch failure also failed: {upd_msg}'
             )
         return RetCode.ERROR, err_msg, add_detail
@@ -298,30 +403,44 @@ def validate_signature(logger: logging.Logger, timestamp, signature, text, datet
     ret = 0
     msg = 'ok'
     
-    timestamp = int(timestamp)
-    if timestamp == 0 or signature == '':
+    try:
+        timestamp = int(timestamp)
+    except (TypeError, ValueError):
+        timestamp = 0
+    signature = signature if isinstance(signature, str) else ''
+    text = text if isinstance(text, str) else str(text or '')
+    if timestamp <= 0 or signature == '':
         ret = 1
         msg = f'validate_signature, timestamp:{timestamp} or signature:{signature} is invalid, reqid:{reqid}!'
-        logger.warning(f'reqid:{reqid} ip:{real_ip} email:{email}, msg: {msg}')
+        logger.warning(f'reqid:{reqid} ip:{real_ip} userid:{userid} email:{email} module:{module} ret:{ret}, msg: {msg}')
         return ret, msg
         
     current_time = int(time.time())  # UTC timestamp
+    text_preview = text[:200] if isinstance(text, str) else text
     if abs(current_time - timestamp) > 3600:  # 运行相差1小时
         ret = 3 # 权限认证失败
         msg = f'Auth failed, please contact us!'
-        logger.info(f'validate_signature22 diff time:{abs(current_time - timestamp)}, {datetime} reqid:{reqid}, first_ip:{first_ip}, real_ip:{real_ip}, userid:{userid}, text:{text}' \
-            f'email:{email}, Signature expired,current time:{current_time}, tstamp({timestamp})')
+        logger.warning(
+            f'validate_signature22 diff time:{abs(current_time - timestamp)}, {datetime} reqid:{reqid}, '
+            f'first_ip:{first_ip}, real_ip:{real_ip}, userid:{userid}, email:{email}, module:{module}, ret:{ret}, '
+            f'text:{text_preview!r}, Signature expired, current time:{current_time}, tstamp({timestamp})'
+        )
         return ret, msg
 
     server_sign = aiflow_hmac_signature(text, timestamp, module)
-    logger.info(f'validate_signature33, {datetime} reqid:{reqid}, first_ip:{first_ip}, real_ip:{real_ip}, userid:{userid}, text:{text},' \
-        f'email:{email}, server_sign:{server_sign}, signature:{signature}')
+    logger.debug(
+        f'validate_signature33, {datetime} reqid:{reqid}, first_ip:{first_ip}, real_ip:{real_ip}, '
+        f'userid:{userid}, email:{email}, module:{module}, text:{text_preview!r}, '
+        f'server_sign:{server_sign}, signature:{signature}'
+    )
     if not server_sign or not signature or not hmac.compare_digest(signature, server_sign):
         ret = 3 # 权限认证失败
         msg = f'Please contact us, auth failed!'
-        logger.info(f'validate_signature44, {datetime} reqid:{reqid}, first_ip:{first_ip}, real_ip:{real_ip}, userid:{userid}, text:{text}' \
-            f'email:{email}, Invalid signature, timestamp:{timestamp},'  \
-            f'client signature:{signature}, server signature:{server_sign}')
+        logger.warning(
+            f'validate_signature44, {datetime} reqid:{reqid}, first_ip:{first_ip}, real_ip:{real_ip}, '
+            f'userid:{userid}, email:{email}, module:{module}, ret:{ret}, text:{text_preview!r}, '
+            f'Invalid signature, timestamp:{timestamp}, client signature:{signature}, server signature:{server_sign}'
+        )
         return ret, msg
     
     return ret, msg
@@ -341,10 +460,14 @@ def validate_text_length(text: str, max_length: int = 700, min_length: int = 0, 
     """
     ret = 0
     msg = 'ok'
+    if not isinstance(text, str):
+        if logger:
+            logger.warning(f'reqid:{reqid}, text is not a string (type:{type(text).__name__})!')
+        return 1, 'Text is invalid'
     textlen = len(text)
     if textlen < min_length:
         if logger:
-            logger.info(f'reqid:{reqid}, textlen:{textlen} is less than {min_length}, text:{text}!')
+            logger.warning(f'reqid:{reqid}, textlen:{textlen} is less than {min_length}, text:{text[:200]!r}!')
         ret = 1
         if min_length == 0:
             msg = f'Text is empty'
@@ -353,7 +476,7 @@ def validate_text_length(text: str, max_length: int = 700, min_length: int = 0, 
         return ret, msg
     if textlen > max_length:
         if logger:
-            logger.info(f'reqid:{reqid}, textlen:{textlen} exceeds limit of {max_length}, text:{text}!')
+            logger.warning(f'reqid:{reqid}, textlen:{textlen} exceeds limit of {max_length}, text:{text[:200]!r}!')
         ret = 1
         msg = 'Text length exceeds characters limit'
         return ret, msg
@@ -371,14 +494,14 @@ def validate_audio_url(converturl: str, reqid: str, first_ip: str, email: str, t
     msg = 'ok'
     upfileinfo = {}
 
-    if not converturl.startswith('/uploads/'):
+    if not isinstance(converturl, str) or not converturl.startswith('/uploads/'):
         ret = 1
         msg = f'Invalid converturl format: {converturl}, reqid:{reqid}'
         logger.warning(f'reqid:{reqid} ip:{first_ip} email:{email}, msg: {msg}')
         return ret, msg, upfileinfo
 
     relative_path = converturl.replace('/uploads/', './data/uploads/')
-    logger.info(f'relative_path:{relative_path}')
+    logger.info(f'reqid:{reqid} relative_path:{relative_path}')
 
     # cm 与 处理分开，不在一台机器，文件存在的检查去掉。
     #if not os.path.exists(relative_path):
@@ -401,7 +524,7 @@ def validate_audio_url(converturl: str, reqid: str, first_ip: str, email: str, t
     if len(parts) != 2:
         ret = 1
         msg = f'Invalid filename format: {upload_filename}'
-        logger.error(f'reqid:{reqid} msg:{msg}')
+        logger.error(f'reqid:{reqid} ip:{first_ip} email:{email} converturl:{converturl} msg:{msg}')
         return ret, msg, upfileinfo
     filename_without_ext = parts[0]
     file_ext = parts[1].lower()
@@ -415,7 +538,7 @@ def validate_audio_url(converturl: str, reqid: str, first_ip: str, email: str, t
     if len(parts) != 3:
         ret = 1
         msg = f'Invalid filename format: {filename_without_ext}'
-        logger.error(f'reqid:{reqid} msg:{msg}')
+        logger.error(f'reqid:{reqid} ip:{first_ip} email:{email} converturl:{converturl} msg:{msg}')
         return ret, msg, upfileinfo
     uploadtime, userip, randomnum = parts
 
@@ -445,14 +568,14 @@ def validate_internal_tts_url(converturl: str, reqid: str, first_ip: str, email:
     msg = 'ok'
     upfileinfo = {}
 
-    if not converturl.startswith('/outdt/'):
+    if not isinstance(converturl, str) or not converturl.startswith('/outdt/'):
         ret = 1
         msg = f'Invalid converturl format: {converturl}, reqid:{reqid}'
         logger.warning(f'reqid:{reqid} ip:{first_ip} email:{email}, msg: {msg}')
         return ret, msg, upfileinfo
 
     relative_path = converturl.replace('/outdt/wavcl/', './data/tts/')
-    logger.info(f'relative_path:{relative_path}')
+    logger.info(f'reqid:{reqid} relative_path:{relative_path}')
 
     # cm 与 处理分开，不在一台机器，文件存在的检查去掉。
     #if not os.path.exists(relative_path):
@@ -476,7 +599,7 @@ def validate_internal_tts_url(converturl: str, reqid: str, first_ip: str, email:
     if len(parts) != 2:
         ret = 1
         msg = f'Invalid filename format: {upload_filename}'
-        logger.error(f'reqid:{reqid} msg:{msg}')
+        logger.error(f'reqid:{reqid} ip:{first_ip} email:{email} converturl:{converturl} msg:{msg}')
         return ret, msg, upfileinfo
     filename_without_ext = parts[0]
     file_ext = parts[1].lower()
@@ -516,7 +639,7 @@ def validate_video_intent_params(
     params = {}
 
     # 对应前端 sourceFields：article → content 签名；upload → uri(uploadedUri) 签名
-    source = json_post_raw.get("source", DEFAULT_VIDEO_SOURCE)
+    source = get_str(json_post_raw, "source", DEFAULT_VIDEO_SOURCE) or DEFAULT_VIDEO_SOURCE
     if source not in VIDEO_SOURCES:
         ret = 1
         msg = f'source is invalid, reqid:{reqid}!'
@@ -527,20 +650,28 @@ def validate_video_intent_params(
         # 前端：content + 用正文签名，正文非空且长度合法才 ready
         ret, msg = validate_text_length(content, MAX_HTMLVIDEO_TEXT_LENGTH, MIN_HTMLVIDEO_TEXT_LENGTH, reqid, logger)
         if ret != 0:
-            logger.info(
-                f'reqid:{reqid}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid},'
-                f'email:{email}, refer:{referer}, source:{source}, content length:{len(content)} {msg}!'
+            content_len = len(content) if isinstance(content, str) else -1
+            logger.warning(
+                f'reqid:{reqid}, first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, '
+                f'email:{email}, refer:{referer}, source:{source}, content length:{content_len} {msg}!'
             )
             return ret, msg, params
         sign_text = content
     elif source == 'upload':
         # 前端：uri = uploadedUri，用 uploadedUri 签名；已上传才 ready
-        if len(uri.strip()) == 0:
+        uri_clean = uri.strip() if isinstance(uri, str) else ""
+        uri_parts = uri_clean.split('/')
+        if (
+            not uri_clean
+            or not uri_clean.startswith('/uploads/')
+            or '..' in uri_parts
+            or '\x00' in uri_clean
+        ):
             ret = 1
             msg = f'uri is invalid, reqid:{reqid}!'
             logger.warning(
                 f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} '
-                f'source:{source} uri:{uri} referer:{referer}'
+                f'source:{source} uri:{uri!r} referer:{referer}'
             )
             return ret, msg, params
         sign_text = uri
@@ -572,17 +703,25 @@ def validate_video_create_params(
 
     source / upload / uri 已在 /api/video/intent 处理，create 校验 content 与 intent 字段。
     签名字段用 message。
-    message / angle / audience / name / summary 必填；customization / notes 可选。
+    content / message / angle / audience / name / summary 必填；arc / customization / notes 可选。
 
     Returns:
         tuple[int, str, dict]: (ret, msg, params)
         params 在校验通过时包含：
         aspect, aspect_ratio, duration, modelcat, modelname, model_entry,
-        message, angle, audience, name, summary, customization, notes
+        message, angle, arc, audience, name, summary, customization, notes, intent_taskid
     """
     params = {}
 
-    aspect = json_post_raw.get("aspect", DEFAULT_VIDEO_ASPECT)
+    if not isinstance(content, str) or len(content.strip()) == 0:
+        ret = 1
+        msg = f'content is empty, reqid:{reqid}!'
+        logger.warning(
+            f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} referer:{referer}'
+        )
+        return ret, msg, params
+
+    aspect = get_str(json_post_raw, "aspect", DEFAULT_VIDEO_ASPECT) or DEFAULT_VIDEO_ASPECT
     if aspect not in VIDEO_ASPECTS:
         ret = 1
         msg = f'aspect is invalid, reqid:{reqid}!'
@@ -590,16 +729,18 @@ def validate_video_create_params(
         return ret, msg, params
     aspect_ratio = VIDEO_ASPECT_RATIO_MAP[aspect]
 
-    style = json_post_raw.get("style", DEFAULT_VIDEO_STYLE)
+    style = get_str(json_post_raw, "style", DEFAULT_VIDEO_STYLE) or DEFAULT_VIDEO_STYLE
     if style not in VIDEO_STYLES:
         ret = 1
         msg = f'style is invalid, reqid:{reqid}!'
         logger.warning(f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} style:{style} referer:{referer}')
         return ret, msg, params
 
-    duration = json_post_raw.get("duration", DEFAULT_VIDEO_DURATION)
+    raw_duration = json_post_raw.get("duration", DEFAULT_VIDEO_DURATION)
+    if raw_duration is None:
+        raw_duration = DEFAULT_VIDEO_DURATION
     try:
-        duration = int(duration)
+        duration = int(raw_duration) if not isinstance(raw_duration, bool) else None
     except (TypeError, ValueError):
         duration = None
     if duration not in VIDEO_DURATIONS:
@@ -611,8 +752,8 @@ def validate_video_create_params(
         )
         return ret, msg, params
 
-    modelcat = json_post_raw.get("modelcat", '')
-    modelname = json_post_raw.get("modelname", '')
+    modelcat = get_str(json_post_raw, "modelcat", '')
+    modelname = get_str(json_post_raw, "modelname", '')
     model_entry = get_common_model(modelcat, modelname)
     if not model_entry:
         ret = 1
@@ -623,47 +764,47 @@ def validate_video_create_params(
         )
         return ret, msg, params
 
-    message = str(json_post_raw.get("message", '') or '').strip()
+    message = get_str(json_post_raw, "message", '').strip()
     if not (0 < len(message) < VIDEO_MESSAGE_MAX_LENGTH):
         ret = 1
         msg = f'message is invalid, reqid:{reqid}!'
         logger.warning(
             f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} '
-            f'message_len:{len(message)} message:{json_post_raw.get("message")!r} referer:{referer}'
+            f'message_len:{len(message)} message:{message[:200]!r} referer:{referer}'
         )
         return ret, msg, params
 
-    angle = str(json_post_raw.get("angle", '') or '').strip()
+    angle = get_str(json_post_raw, "angle", '').strip()
     if not (0 < len(angle) < VIDEO_ANGLE_MAX_LENGTH):
         ret = 1
         msg = f'angle is invalid, reqid:{reqid}!'
         logger.warning(
             f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} '
-            f'angle_len:{len(angle)} angle:{json_post_raw.get("angle")!r} referer:{referer}'
+            f'angle_len:{len(angle)} angle:{angle[:200]!r} referer:{referer}'
         )
         return ret, msg, params
 
-    arc = str(json_post_raw.get("arc", '') or '').strip()
-    if not (0 < len(arc) < VIDEO_ARC_MAX_LENGTH):
+    arc = get_str(json_post_raw, "arc", '').strip()
+    if len(arc) >= VIDEO_ARC_MAX_LENGTH:
         ret = 1
         msg = f'arc is invalid, reqid:{reqid}!'
         logger.warning(
             f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} '
-            f'arc_len:{len(arc)} arc:{json_post_raw.get("arc")!r} referer:{referer}'
+            f'arc_len:{len(arc)} arc:{arc[:200]!r} referer:{referer}'
         )
         return ret, msg, params
 
-    audience = str(json_post_raw.get("audience", '') or '').strip()
+    audience = get_str(json_post_raw, "audience", '').strip()
     if not (0 < len(audience) < VIDEO_AUDIENCE_MAX_LENGTH):
         ret = 1
         msg = f'audience is invalid, reqid:{reqid}!'
         logger.warning(
             f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} '
-            f'audience_len:{len(audience)} audience:{json_post_raw.get("audience")!r} referer:{referer}'
+            f'audience_len:{len(audience)} audience:{audience[:200]!r} referer:{referer}'
         )
         return ret, msg, params
 
-    name = str(json_post_raw.get("name", '') or '').strip()
+    name = get_str(json_post_raw, "name", '').strip()
     if not name:
         ret = 1
         msg = f'name is invalid, reqid:{reqid}!'
@@ -679,24 +820,24 @@ def validate_video_create_params(
         )
         name = name[:VIDEO_NAME_MAX_LENGTH]
 
-    summary = str(json_post_raw.get("summary", '') or '').strip()
+    summary = get_str(json_post_raw, "summary", '').strip()
     if not (0 < len(summary) < VIDEO_SUMMARY_MAX_LENGTH):
         ret = 1
         msg = f'summary is invalid, reqid:{reqid}!'
         logger.warning(
             f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} msg:{msg} '
-            f'summary_len:{len(summary)} summary:{json_post_raw.get("summary")!r} referer:{referer}'
+            f'summary_len:{len(summary)} summary:{summary[:200]!r} referer:{referer}'
         )
         return ret, msg, params
 
-    customization = str(json_post_raw.get("customization", '') or '').strip()
+    customization = get_str(json_post_raw, "customization", '').strip()
     if len(customization) > VIDEO_CUSTOMIZATION_MAX_LENGTH:
         logger.warning(
             f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} '
             f'customization truncated from {len(customization)} to {VIDEO_CUSTOMIZATION_MAX_LENGTH} referer:{referer}'
         )
         customization = customization[:VIDEO_CUSTOMIZATION_MAX_LENGTH]
-    notes = str(json_post_raw.get("notes", '') or '').strip()
+    notes = get_str(json_post_raw, "notes", '').strip()
     if len(notes) > VIDEO_NOTES_MAX_LENGTH:
         logger.warning(
             f'reqid:{reqid} ip:{real_ip} uid:{uid} email:{email} '
@@ -704,7 +845,7 @@ def validate_video_create_params(
         )
         notes = notes[:VIDEO_NOTES_MAX_LENGTH]
 
-    intent_taskid = json_post_raw.get("intent_taskid", "")
+    intent_taskid = get_str(json_post_raw, "intent_taskid", "").strip()
 
     params = {
         "aspect": aspect,

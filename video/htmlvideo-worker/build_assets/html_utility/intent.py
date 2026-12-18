@@ -3,15 +3,159 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
 import re
+import shutil
+import subprocess
+import tempfile
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 
 from html_utility.claude_cli import run_claude_result
 
 INTENT_REQUIRED_FIELDS = ("message", "angle", "audience", "name", "summary")
 INTENT_FILENAME = "intent.json"
+MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_UPLOAD_TEXT_LENGTH = 10000
+_TEXT_UPLOAD_EXTENSIONS = frozenset({
+    ".txt", ".md", ".markdown", ".csv", ".tsv", ".json",
+    ".srt", ".vtt", ".html", ".htm", ".xml", ".yaml", ".yml", ".rst", ".log",
+})
+
+
+def _extract_docx_bytes(raw_bytes: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        xml_bytes = zf.read("word/document.xml")
+    root = ET.fromstring(xml_bytes)
+    paragraphs: list[str] = []
+    for para in root.iter():
+        if para.tag.endswith("}p") or para.tag == "p":
+            texts = [
+                node.text
+                for node in para.iter()
+                if (node.tag.endswith("}t") or node.tag == "t") and node.text
+            ]
+            if texts:
+                paragraphs.append("".join(texts))
+    return "\n".join(paragraphs)
+
+
+def _extract_pdf_bytes(raw_bytes: bytes) -> str:
+    for mod_name in ("pypdf", "PyPDF2"):
+        try:
+            mod = __import__(mod_name)
+            reader = mod.PdfReader(io.BytesIO(raw_bytes))
+            return "\n".join((page.extract_text() or "") for page in reader.pages)
+        except ImportError:
+            continue
+    try:
+        import fitz  # type: ignore
+        with fitz.open(stream=raw_bytes, filetype="pdf") as doc:
+            return "\n".join(page.get_text() for page in doc)
+    except ImportError:
+        pass
+    pdftotext_bin = shutil.which("pdftotext")
+    if pdftotext_bin:
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=True) as tmp_pdf:
+            tmp_pdf.write(raw_bytes)
+            tmp_pdf.flush()
+            proc = subprocess.run(
+                [pdftotext_bin, tmp_pdf.name, "-"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode == 0:
+                return proc.stdout
+    raise ValueError("PDF text extraction runtime is unavailable; please upload .txt/.md/.docx or paste article text")
+
+
+def _decode_text_bytes(raw_bytes: bytes) -> str:
+    if b"\x00" in raw_bytes[:4096]:
+        raise ValueError("uploaded file appears to be binary, not plain text")
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return raw_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _read_upload_raw_bytes(uri: str, logger: logging.Logger) -> tuple[bytes, str]:
+    uri_clean = (uri or "").strip()
+    parts = uri_clean.split("/")
+    if not uri_clean.startswith("/uploads/") or ".." in parts or "\x00" in uri_clean:
+        raise ValueError(f"invalid upload uri: {uri!r}")
+
+    rel_subpath = uri_clean[len("/uploads/"):].lstrip("/")
+    if not rel_subpath:
+        raise ValueError(f"invalid upload uri: {uri!r}")
+
+    uploads_root = os.path.realpath(
+        os.environ.get("HTMLVIDEO_UPLOADS_DIR") or "/app/data/uploads"
+    )
+    candidate_roots = [uploads_root]
+    alt_local_root = os.path.realpath("./data/uploads")
+    if alt_local_root not in candidate_roots:
+        candidate_roots.append(alt_local_root)
+
+    ext = os.path.splitext(rel_subpath)[1].lower()
+    for root in candidate_roots:
+        full_path = os.path.realpath(os.path.join(root, rel_subpath))
+        if full_path != root and full_path.startswith(root + os.sep) and os.path.isfile(full_path):
+            size = os.path.getsize(full_path)
+            if size > MAX_UPLOAD_FILE_BYTES:
+                raise ValueError(f"uploaded file exceeds {MAX_UPLOAD_FILE_BYTES} bytes: {uri}")
+            with open(full_path, "rb") as f:
+                return f.read(), ext
+
+    nginx_host = (os.environ.get("LOCAL_NGINX_HOST") or "").strip()
+    if nginx_host:
+        base = nginx_host if nginx_host.startswith(("http://", "https://")) else f"http://{nginx_host}"
+        url = f"{base.rstrip('/')}{uri_clean}"
+        logger.info(f"upload file not on local disk, fetching from local nginx: {url}")
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            data = resp.read(MAX_UPLOAD_FILE_BYTES + 1)
+            if len(data) > MAX_UPLOAD_FILE_BYTES:
+                raise ValueError(f"uploaded file exceeds {MAX_UPLOAD_FILE_BYTES} bytes: {uri}")
+            return data, ext
+
+    raise FileNotFoundError(f"uploaded file not found for uri: {uri}")
+
+
+def load_upload_content(
+    uri: str,
+    logger: logging.Logger,
+    max_length: int = MAX_UPLOAD_TEXT_LENGTH,
+) -> str:
+    """读取并解析 /uploads/... 文档为纯文本，超出 max_length 时截断。"""
+    raw_bytes, ext = _read_upload_raw_bytes(uri, logger)
+    if not raw_bytes:
+        raise ValueError(f"uploaded file is empty: {uri}")
+
+    if ext == ".docx":
+        text = _extract_docx_bytes(raw_bytes)
+    elif ext == ".pdf":
+        text = _extract_pdf_bytes(raw_bytes)
+    elif ext in _TEXT_UPLOAD_EXTENSIONS or ext == "":
+        text = _decode_text_bytes(raw_bytes)
+    else:
+        raise ValueError(f"unsupported upload file extension: {ext!r}")
+
+    text = text.strip()
+    if not text:
+        raise ValueError(f"extracted text from uploaded file is empty: {uri}")
+
+    if max_length > 0 and len(text) > max_length:
+        logger.warning(
+            f"upload content truncated from {len(text)} to {max_length} chars for uri:{uri}"
+        )
+        text = text[:max_length]
+    return text
 
 
 def _build_identify_intent_prompt(content: str) -> str:

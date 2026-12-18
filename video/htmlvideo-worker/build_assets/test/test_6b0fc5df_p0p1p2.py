@@ -98,10 +98,11 @@ tl.fromTo(".c3-ring-b", { scale: 0.45, autoAlpha: 0.4 }, { scale: 2.1, autoAlpha
         self.assertIn("gap: 1.6cqh; text-align: center;", cleaned)
 
     def test_p1_stagger_and_hedge_defaults(self):
-        self.assertEqual(frame_html.DEFAULT_HEDGE_AFTER, 110)
-        self.assertEqual(frame_html.DEFAULT_LAUNCH_STAGGER_SECONDS, 0.35)
-        self.assertEqual(visual.DEFAULT_PREFIX_WARMUP_SECONDS, 1.8)
-        self.assertEqual(visual.DEFAULT_LAUNCH_STAGGER_SECONDS, 0.25)
+        self.assertEqual(frame_html.DEFAULT_HEDGE_AFTER, 80)
+        self.assertEqual(frame_html.DEFAULT_PREFIX_WARMUP_SECONDS, 4.8)
+        self.assertEqual(frame_html.DEFAULT_LAUNCH_STAGGER_SECONDS, 0.45)
+        self.assertEqual(visual.DEFAULT_PREFIX_WARMUP_SECONDS, 3.0)
+        self.assertEqual(visual.DEFAULT_LAUNCH_STAGGER_SECONDS, 0.35)
 
 
 if __name__ == "__main__":

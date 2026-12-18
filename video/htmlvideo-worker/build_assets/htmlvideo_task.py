@@ -2,11 +2,11 @@
 
 import json
 import os
+import shutil
 import socket
 import time
 import random
 import gc
-import threading
 
 import torch
 
@@ -42,16 +42,18 @@ from celery_worker import celery_app
 from cmwk_common.log import setup_logger, set_reqid, clear_reqid
 from utility.gpu_util import cuda_error_handler
 
-from html_utility.video_constant import LANGUAGE_MAP
-from html_utility.intent import INTENT_FILENAME, identify_intent
+from html_utility.video_constant import LANGUAGE_MAP, resolve_video_language
+from html_utility.intent import INTENT_FILENAME, identify_intent, load_upload_content
+from html_utility.claude_cli import cleanup_api_bodies
 from html_utility.render import probe_video_duration_s
 from html_utility.create_pipeline import (
+    finalize_progress,
     parallel_caption_frames,
     parallel_tts_visual,
+    report_progress,
     step_init,
     step_render,
     step_storyboard,
-    step_sync_duration,
     step_verify,
 )
 # CUDA调试建议：
@@ -83,22 +85,25 @@ indextts_model = None
 WORKER_HOSTNAME = socket.gethostname()
 
 
+def _cleanup_gpu_cache(logger, stage: str = "task end") -> None:
+    try:
+        if torch.cuda.is_initialized() and torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            gc.collect()
+    except Exception as cleanup_err:
+        logger.warning(f"GPU cleanup failed at {stage}: {cleanup_err}")
+
+
 def _fail(logger, task_id, domain, msg):
     logger.error(f"task_id:{task_id} {msg}")
+    finalize_progress(task_id)
     update_task_status(logger, task_id, domain, TaskStatus.FAILED, payload_msg=msg)
     return gen_res_dict(1, msg)
 
 
 def _ok(logger, task_id, domain, status, info_msg):
-    logger.info(info_msg)
-    # 过程态上报不阻塞主流程；FAILED/COMPLETE 仍走同步 update_task_status
-    threading.Thread(
-        target=update_task_status,
-        args=(logger, task_id, domain, status),
-        kwargs={"payload_msg": status},
-        daemon=True,
-        name=f"update-status-{task_id}-{status}",
-    ).start()
+    report_progress(logger, task_id, domain, status, info_msg)
 
 # 设备相关变量定义 - 在导入之后
 is_half = ishalf()
@@ -109,33 +114,43 @@ dtype = get_dtype()
 @celery_app.task(name='task_video_intent')
 @cuda_error_handler(logger)
 def video_intent(payload):
+    payload = payload if isinstance(payload, dict) else {}
     uid = payload.get('uid', '')
     email = payload.get('email', '')
     task_id = payload.get('task_id', '') or '0'
-    domain = payload.get('domain', '')
-    content = payload.get('content', '') or ''
-    source = payload.get('source', 'article') or 'article'
-    uri = payload.get('uri', '') or ''
+    domain = normalize_domain(payload.get('domain', ''))
+    content = str(payload.get('content', '') or '')
+    source = str(payload.get('source', 'article') or 'article')
+    uri = str(payload.get('uri', '') or '')
     set_reqid(task_id)
     try:
         logger.info(
-            f'task_id:{task_id} video_intent start source:{source} uri:{uri}'
+            f'task_id:{task_id} video_intent start domain:{domain} source:{source} uri:{uri}'
         )
         # 与前端 sourceFields / uscm validate 一致：article → content；upload → uri
         if source == 'article':
             if len(content.strip()) == 0:
                 ret = 1
-                msg = f'content:{content} is empty, task_id:{task_id}, worker:{WORKER_HOSTNAME}!'
+                msg = f'content is empty, task_id:{task_id}, worker:{WORKER_HOSTNAME}!'
                 logger.warning(f'msg: {msg}')
                 update_task_status(logger, task_id, domain, TaskStatus.FAILED, payload_msg=msg)
                 return gen_res_dict(ret, msg)
         elif source == 'upload':
             if len(uri.strip()) == 0:
                 ret = 1
-                msg = f'uri:{uri} is empty, task_id:{task_id}, worker:{WORKER_HOSTNAME}!'
+                msg = f'uri is empty, task_id:{task_id}, worker:{WORKER_HOSTNAME}!'
                 logger.warning(f'msg: {msg}')
                 update_task_status(logger, task_id, domain, TaskStatus.FAILED, payload_msg=msg)
                 return gen_res_dict(ret, msg)
+            if not content.strip():
+                try:
+                    content = load_upload_content(uri, logger=logger)
+                except Exception as load_err:
+                    ret = 1
+                    msg = f'load_upload_content failed for uri:{uri}, task_id:{task_id}, worker:{WORKER_HOSTNAME}: {load_err}'
+                    logger.warning(f'msg: {msg}')
+                    update_task_status(logger, task_id, domain, TaskStatus.FAILED, payload_msg=msg)
+                    return gen_res_dict(ret, msg)
         else:
             ret = 1
             msg = f'source:{source} is invalid, task_id:{task_id}, worker:{WORKER_HOSTNAME}!'
@@ -191,42 +206,45 @@ def video_intent(payload):
 @celery_app.task(name='task_video_create')
 @cuda_error_handler(logger)
 def video_create(payload):
+    payload = payload if isinstance(payload, dict) else {}
     uid = payload.get('uid', '')
     email = payload.get('email', '')
     task_id = payload.get('task_id', '') or '0'
     domain = normalize_domain(payload.get('domain', ''))
-    intent_taskid = payload.get('intent_taskid', '')
-    content = payload.get('content', '')
-    aspect = payload.get('aspect')
-    style = payload.get('style')
-    duration = payload.get('duration')
-    #language = payload.get('language', 'english')
-    modelcat = payload.get('modelcat', 'english')
-    modelname = payload.get('modelname', '')
-    message = payload.get('message', '') 
-    angle = payload.get('angle', '')
-    arc = payload.get('arc', '')
-    audience = payload.get('audience', '')
-    name = payload.get('name', '')
-    summary = payload.get('summary', '')
-    customization = payload.get('customization', '')
-    notes = payload.get('notes', '')
-
-    language = LANGUAGE_MAP[modelcat]
     set_reqid(task_id)
     try:
+        intent_taskid = str(payload.get('intent_taskid', '') or '')
+        content = str(payload.get('content', '') or '')
+        aspect = payload.get('aspect')
+        style = payload.get('style')
+        duration = payload.get('duration')
+        modelcat = str(payload.get('modelcat', 'english') or 'english')
+        modelname = str(payload.get('modelname', '') or '')
+        model_entry = payload.get('model_entry')
+        message = str(payload.get('message', '') or '')
+        angle = str(payload.get('angle', '') or '')
+        arc = str(payload.get('arc', '') or '')
+        audience = str(payload.get('audience', '') or '')
+        name = str(payload.get('name', '') or '')
+        summary = str(payload.get('summary', '') or '')
+        customization = str(payload.get('customization', '') or '')
+        notes = str(payload.get('notes', '') or '')
+
+        language, lang_matched = resolve_video_language(modelcat, model_entry=model_entry, default="en")
+        if not lang_matched:
+            logger.warning(
+                f'task_id:{task_id} unrecognized modelcat:{modelcat!r}, fallback language to {language!r}'
+            )
+
         logger.info(
-            f'task_id:{task_id} htmlvideo start aspect:{aspect} style:{style} '
-            f'duration:{duration} language:{language} modelcat:{modelcat} modelname:{modelname}'
-            f'message:{message} angle:{angle} arc:{arc} audience:{audience} name:{name} intent_taskid:{intent_taskid}'
+            f'task_id:{task_id} htmlvideo start domain:{domain} aspect:{aspect} style:{style} '
+            f'duration:{duration} language:{language} modelcat:{modelcat} modelname:{modelname} '
+            f'message:{message} angle:{angle} arc:{arc} audience:{audience} name:{name} intent_taskid:{intent_taskid} '
             f'summary:{summary} customization:{customization} notes:{notes}'
         )
         if len(content.strip()) == 0:
-            ret = 1
-            msg = f'content:{content} is empty, task_id:{task_id}, worker:{WORKER_HOSTNAME}!'
-            logger.warning(f'msg: {msg}')
-            update_task_status(logger, task_id, domain, TaskStatus.FAILED, payload_msg=msg)
-            return gen_res_dict(ret, msg)
+            msg = f'content is empty, task_id:{task_id}, worker:{WORKER_HOSTNAME}!'
+            return _fail(logger, task_id, domain, msg)
 
         localtime = time.localtime(time.time())
         today = time.strftime(DAY_FORMAT, localtime)
@@ -244,12 +262,15 @@ def video_create(payload):
         cost_verify = 0.0
         cost_render = 0.0
 
-        video_dir = f'/app/videos'
-        #today = "2026-11-16"
-        #task_id = "6afb004009d47552"
+        video_dir = '/app/videos'
         project_dir = f'{video_dir}/{today}/user{uid}/{task_id}'
-        #project_dir = f'{video_dir}/2026-11-11/userclm17919893695531772/6af47d10f984844e'
         video_name = f'{task_id}_{datetime_str}_{random_number:03d}.mp4'
+        if os.path.isdir(project_dir) and os.listdir(project_dir):
+            logger.warning(
+                f'task_id:{task_id} project_dir already exists and non-empty (redelivered task), '
+                f'cleaning before hyperframes init: {project_dir}'
+            )
+            shutil.rmtree(project_dir)
         os.makedirs(project_dir, exist_ok=True)
 
         # hyperframes init 要求目标目录为空；BRIEF.md 必须在 init 之后写入
@@ -302,10 +323,6 @@ def video_create(payload):
         if tv.visual.ret != 0:
             return _fail(logger, task_id, domain, tv.visual.msg)
 
-        r = step_sync_duration(logger, project_dir, task_id)
-        if r.ret != 0:
-            return _fail(logger, task_id, domain, r.msg)
-
         cf = parallel_caption_frames(logger, project_dir, task_id, domain)
         cost_caption = cf.caption.cost
         cost_packets = cf.frames.extra_costs.get("packets", 0.0)
@@ -335,93 +352,76 @@ def video_create(payload):
             f'project_dir:{project_dir} cost:{cost_render:.1f}s',
         )
 
-        #output_file = '6af6699ac7c3bba6_20261113013627_056.mp4'
-        #output_path = f'{video_dir}/2026-11-11/userclm17919893695531772/6af47d10f984844e/{output_file}'
         output_file = video_name
         output_path = f'{project_dir}/{output_file}'
-        try:
-            delivery_transport = resolve_delivery_transport(email)
-            proxies = get_socat_proxy_configs() if delivery_transport == "rsync" else []
-            # short_uri_prefix: sync success -> /outdt{prefix}/file; complete only after async sync
-            short_uri_prefix = f'/video/{today}/user{uid}'
-            remote_target_dir = f'{get_remote_htmlvideosave_dir()}/{today}/user{uid}'
-            # TODO: 在 enqueue 前完成 htmlvideo 生成，写入 output_path / output_file
+        delivery_transport = resolve_delivery_transport(email)
+        proxies = get_socat_proxy_configs() if delivery_transport == "rsync" else []
+        # short_uri_prefix: sync success -> /outdt{prefix}/file; complete only after async sync
+        short_uri_prefix = f'/video/{today}/user{uid}'
+        remote_target_dir = f'{get_remote_htmlvideosave_dir()}/{today}/user{uid}'
 
-            if not output_path or not output_file or not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
-                msg = (
-                    f'htmlvideo output missing or empty before sync, task_id:{task_id}, '
-                    f'output_path:{output_path}, worker:{WORKER_HOSTNAME}'
-                )
-                logger.error(msg)
-                update_task_status(logger, task_id, domain, TaskStatus.FAILED, payload_msg=msg)
-                return gen_res_dict(1, msg)
-
-            actual_credits_cost = None
-            try:
-                target_duration_int = int(duration) if duration is not None else None
-            except (TypeError, ValueError):
-                target_duration_int = None
-            actual_duration_s = probe_video_duration_s(output_path, logger=logger)
-            if actual_duration_s is not None:
-                actual_credits_cost = resolve_video_settle_credits(
-                    domain, actual_duration_s, target_duration=target_duration_int,
-                )
-                logger.info(
-                    f'task_id:{task_id} domain:{domain} video_credits_settle '
-                    f'target_duration:{target_duration_int}s actual_duration:{actual_duration_s:.2f}s '
-                    f'actual_credits_cost:{actual_credits_cost}'
-                )
-
-            sync_job = SyncJob(
-                source_file=output_path,
-                target_dir=remote_target_dir,
-                task_id=task_id,
-                short_uri_prefix=short_uri_prefix,
-                output_file=output_file,
-                proxies=list(proxies),
-                transport=delivery_transport,
-                domain=domain,
-                actual_credits_cost=actual_credits_cost,
+        if not output_path or not output_file or not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
+            msg = (
+                f'htmlvideo output missing or empty before sync, task_id:{task_id}, '
+                f'output_path:{output_path}, worker:{WORKER_HOSTNAME}'
             )
-            if not enqueue_delivery_job(logger, sync_job):
-                msg = f'enqueue sync failed, queue full or workers down, task_id:{task_id}, worker:{WORKER_HOSTNAME}'
-                logger.error(msg)
-                update_task_status(logger, task_id, domain, TaskStatus.FAILED, payload_msg=msg)
+            return _fail(logger, task_id, domain, msg)
 
-        except Exception as e:
-            logger.error(f'Error in gen_htmlvideo for task_id:{task_id}, worker:{WORKER_HOSTNAME}: {e}')
-            msg = f'Error in gen_htmlvideo for task_id:{task_id}, worker:{WORKER_HOSTNAME}: {e}'
-            update_task_status(logger, task_id, domain, TaskStatus.FAILED, payload_msg=msg)
-            try:
-                if torch.cuda.is_initialized() and torch.cuda.is_available():
-                    torch.cuda.synchronize()
-                    torch.cuda.empty_cache()
-                    gc.collect()
-            except Exception as cleanup_error:
-                logger.warning(f'GPU cleanup failed in exception handler: {cleanup_error}')
-            return gen_res_dict(1, msg)
-
-        # 任务结束：仅回收本轮推理显存碎片，不负责释放常驻模型主机内存
+        actual_credits_cost = None
         try:
-            if torch.cuda.is_initialized() and torch.cuda.is_available():
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
-                gc.collect()
-        except Exception as e:
-            logger.warning(f'GPU cleanup failed at task end: {e}')
+            target_duration_int = int(duration) if duration is not None else None
+        except (TypeError, ValueError):
+            target_duration_int = None
+        actual_duration_s = probe_video_duration_s(output_path, logger=logger)
+        if actual_duration_s is not None:
+            actual_credits_cost = resolve_video_settle_credits(
+                domain, actual_duration_s, target_duration=target_duration_int,
+            )
+            logger.info(
+                f'task_id:{task_id} domain:{domain} video_credits_settle '
+                f'target_duration:{target_duration_int}s actual_duration:{actual_duration_s:.2f}s '
+                f'actual_credits_cost:{actual_credits_cost}'
+            )
+        else:
+            logger.warning(
+                f'task_id:{task_id} domain:{domain} probe_video_duration_s returned None '
+                f'for output_path:{output_path}, settling without actual_credits_cost override'
+            )
+
+        # 入队投递前收口所有过程态上报，避免 VIDEO_RENDERED 晚于投递 COMPLETE/FAILED 到达 UserServer
+        finalize_progress(task_id)
+
+        sync_job = SyncJob(
+            source_file=output_path,
+            target_dir=remote_target_dir,
+            task_id=task_id,
+            short_uri_prefix=short_uri_prefix,
+            output_file=output_file,
+            proxies=list(proxies),
+            transport=delivery_transport,
+            domain=domain,
+            actual_credits_cost=actual_credits_cost,
+        )
+        if not enqueue_delivery_job(logger, sync_job):
+            msg = f'enqueue sync failed, queue full or workers down, task_id:{task_id}, worker:{WORKER_HOSTNAME}'
+            return _fail(logger, task_id, domain, msg)
 
         cost_total = time.time() - start_time
         logger.info(
             f'task_id:{task_id}, htmlvideo finish, sync enqueued, transport:{delivery_transport} '
             f'time[init:{cost_init:.1f}s storyboard:{cost_storyboard:.1f}s audio:{cost_audio:.1f}s '
-            f'visual:{cost_visual:.1f}s packets:{cost_packets:.1f}s frame_html:{cost_frame_html:.1f}s '
-            f'verify:{cost_verify:.1f}s render:{cost_render:.1f}s '
+            f'visual:{cost_visual:.1f}s caption:{cost_caption:.1f}s packets:{cost_packets:.1f}s '
+            f'frame_html:{cost_frame_html:.1f}s verify:{cost_verify:.1f}s render:{cost_render:.1f}s '
             f'total:{cost_total:.1f}s]'
         )
 
-        result = f"Processed: {task_id}"
-        return result
+        return f"Processed: {task_id}"
+    except Exception as e:
+        msg = f'Error in video_create for task_id:{task_id}, worker:{WORKER_HOSTNAME}: {e}'
+        return _fail(logger, task_id, domain, msg)
     finally:
+        # 任务结束（无论成功或失败）：回收本轮推理显存碎片并清理 reqid
+        _cleanup_gpu_cache(logger, stage="video_create finally")
         clear_reqid()
 
 # 应用启动时初始化跨区 socat SSH（quic 保底也用）+ 局域网 HTTP + 异步投递队列
@@ -466,4 +466,10 @@ def initialize_file_delivery():
 
 # 应用启动时初始化 SSH ControlMaster 连接与投递队列
 initialize_file_delivery()
+
+# 启动期按策略清理超龄/超容的 api-bodies 抓包（默认保留最近 7 天 / 上限 500 MB）
+try:
+    cleanup_api_bodies(logger=logger)
+except Exception as _cleanup_err:
+    logger.warning(f"startup cleanup_api_bodies failed: {_cleanup_err}")
 

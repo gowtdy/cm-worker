@@ -112,7 +112,12 @@ def update_task_status(
     """uri → out_path，payload_msg → task_message；generate_content / actual_credits_cost 仅在需要时回传。"""
     status_value = task_status.value if isinstance(task_status, TaskStatus) else str(task_status or "")
     reqid = None if task_id is None else str(task_id)
-    task_message = None if payload_msg is None else str(payload_msg)
+    if payload_msg is None:
+        task_message = None
+    elif isinstance(payload_msg, TaskStatus):
+        task_message = payload_msg.value
+    else:
+        task_message = str(payload_msg)
     out_path = None if uri is None else str(uri)
     return post_update_task(
         logger, task_id, domain,

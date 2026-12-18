@@ -1,6 +1,7 @@
 """HTTP client for the QUIC sidecar POST /upload API."""
 
 import json
+import math
 import os
 import time
 import urllib.error
@@ -46,6 +47,13 @@ def quic_x_filename(
     if rel and name:
         return f"{rel}/{name}"
     return name or rel
+
+
+def effective_upload_timeout_sec(body_bytes: int, base_timeout_sec: int) -> int:
+    """Scale upload timeout for larger videos: at least max(15s, 1.5s/MB) and base_timeout_sec."""
+    size_mb = max(0.0, float(body_bytes) / (1024.0 * 1024.0))
+    size_floor = math.ceil(max(15.0, size_mb * 1.5))
+    return max(int(base_timeout_sec or 0), size_floor)
 
 
 class QuicHttpTransport:
@@ -119,8 +127,9 @@ class QuicHttpTransport:
         if filename:
             req.add_header("x-filename", filename)
 
+        timeout_sec = effective_upload_timeout_sec(len(body), self.timeout_sec)
         try:
-            with self._urlopen(req, timeout=self.timeout_sec) as resp:
+            with self._urlopen(req, timeout=timeout_sec) as resp:
                 raw = resp.read()
                 code = getattr(resp, "status", None) or resp.getcode()
                 payload = _parse_json(raw)

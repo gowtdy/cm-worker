@@ -91,8 +91,92 @@ def _trunc_retry_max_output(logger: logging.Logger) -> int:
         return _TRUNC_RETRY_MAX_OUTPUT
 
 
-def _run_verify_phase(project_dir: str, phase: str, timeout: int, logger: logging.Logger) -> tuple[int, str]:
+def _dirty_snapshot_enabled() -> bool:
+    """Whether round 2+ verify rescans pass `--dirty-frames` for incremental snapshots (P1-4)."""
+    raw = os.environ.get("HTMLVIDEO_VERIFY_DIRTY_SNAPSHOT", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+_MOUNTED_DIV_RE = re.compile(r"<div\b([\s\S]*?)>", re.IGNORECASE)
+_MOUNTED_SRC_RE = re.compile(r'\bdata-composition-src="([^"]+)"')
+_MOUNTED_ID_RE = re.compile(r'\bid="el-([A-Za-z0-9_-]+)"')
+_MOUNTED_START_RE = re.compile(r'\bdata-start="([\d.]+)"')
+_MOUNTED_DUR_RE = re.compile(r'\bdata-duration="([\d.]+)"')
+
+
+def _mounted_frame_relpaths(project_dir: str) -> list[str]:
+    """Return mounted scene frame paths in `index.html` order (matching frame-midpoints.mjs)."""
+    index_path = os.path.join(project_dir, INDEX_FILENAME)
+    if not os.path.isfile(index_path):
+        return []
+    try:
+        with open(index_path, encoding="utf-8") as fh:
+            html = fh.read()
+    except OSError:
+        return []
+    frames: list[str] = []
+    for m in _MOUNTED_DIV_RE.finditer(html):
+        attrs = m.group(1)
+        src_m = _MOUNTED_SRC_RE.search(attrs)
+        if not src_m:
+            continue
+        src = src_m.group(1).lstrip("./")
+        id_m = _MOUNTED_ID_RE.search(attrs)
+        comp_id = id_m.group(1) if id_m else ""
+        if comp_id == "captions" or re.search(r"(?:^|/)captions\.html$", src, re.IGNORECASE):
+            continue
+        start_m = _MOUNTED_START_RE.search(attrs)
+        dur_m = _MOUNTED_DUR_RE.search(attrs)
+        if not start_m or not dur_m:
+            continue
+        try:
+            float(start_m.group(1))
+            dur = float(dur_m.group(1))
+        except ValueError:
+            continue
+        if dur <= 0:
+            continue
+        frames.append(src)
+    return frames
+
+
+def _compute_dirty_frame_indices(
+    project_dir: str,
+    before_snapshot: dict[str, str] | None,
+    after_snapshot: dict[str, str] | None,
+) -> list[int] | None:
+    """Return 0-based indices of modified mounted frames, or None when a full snapshot is needed."""
+    if not _dirty_snapshot_enabled() or not before_snapshot or not after_snapshot:
+        return None
+    mounted = _mounted_frame_relpaths(project_dir)
+    if len(mounted) < 2:
+        return None
+    idx_by_rel = {rel: idx for idx, rel in enumerate(mounted)}
+    all_keys = set(before_snapshot) | set(after_snapshot)
+    dirty: set[int] = set()
+    for rel in all_keys:
+        if before_snapshot.get(rel) == after_snapshot.get(rel):
+            continue
+        if rel not in idx_by_rel:
+            # Shared/non-frame file (e.g. captions.html) changed → full snapshot
+            return None
+        dirty.add(idx_by_rel[rel])
+    if not dirty or len(dirty) >= len(mounted):
+        return None
+    return sorted(dirty)
+
+
+def _run_verify_phase(
+    project_dir: str,
+    phase: str,
+    timeout: int,
+    logger: logging.Logger,
+    *,
+    dirty_frames: list[int] | None = None,
+) -> tuple[int, str]:
     cmd = ["node", VERIFY_ALL_SCRIPT, "--videodir", project_dir, "--phase", phase]
+    if phase in ("verify", "visual") and dirty_frames and _dirty_snapshot_enabled():
+        cmd += ["--dirty-frames", ",".join(str(i) for i in sorted(set(dirty_frames)))]
     logger.info("verify-all %s: %s", phase, " ".join(cmd))
     try:
         proc = subprocess.run(
@@ -130,7 +214,12 @@ def _run_prepare(project_dir: str, logger: logging.Logger) -> tuple[int, str]:
     return _run_verify_phase(project_dir, "prepare", _PREPARE_TIMEOUT_S, logger)
 
 
-def _run_verify(project_dir: str, logger: logging.Logger) -> tuple[int, str]:
+def _run_verify(
+    project_dir: str,
+    logger: logging.Logger,
+    *,
+    dirty_frames: list[int] | None = None,
+) -> tuple[int, str]:
     """Deterministic two-gate scan (no model). Returns ``(rc, output)``.
 
     Order inside ``verify-all.mjs --phase verify``:
@@ -152,7 +241,9 @@ def _run_verify(project_dir: str, logger: logging.Logger) -> tuple[int, str]:
     prepare already ran once in this session. This phase does not modify files
     except the snapshot, and only after the mechanical gate passes.
     """
-    return _run_verify_phase(project_dir, "verify", _VERIFY_TIMEOUT_S, logger)
+    return _run_verify_phase(
+        project_dir, "verify", _VERIFY_TIMEOUT_S, logger, dirty_frames=dirty_frames
+    )
 
 
 def _run_visual_only(project_dir: str, logger: logging.Logger) -> tuple[int, str]:
@@ -762,12 +853,18 @@ def _auto_fix_overlaps(
     output: str,
     round_no: int,
     logger: logging.Logger,
+    visual_baseline: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     """Deterministically mark safe ``designed_overlay`` rows and delete
     redundant in-frame caption strips, then rescan if any file was written.
     Returns the (possibly unchanged) ``(rc, output)``; an auto-fix crash is
     logged and never fails verify.
     """
+    before_snapshot = (
+        visual_baseline
+        if visual_baseline is not None
+        else (_snapshot_composition_html(project_dir) if _dirty_snapshot_enabled() else None)
+    )
     changed = False
     for autofix, name in (
         (autofix_designed_overlays, "auto-overlap"),
@@ -790,6 +887,11 @@ def _auto_fix_overlaps(
         )
     if not changed:
         return rc, output
+    dirty = _compute_dirty_frame_indices(
+        project_dir, before_snapshot, _snapshot_composition_html(project_dir)
+    )
+    if dirty:
+        return _run_verify(project_dir, logger, dirty_frames=dirty)
     return _run_verify(project_dir, logger)
 
 
@@ -877,6 +979,7 @@ def _apply_model_fix(
     round_no: int,
     logger: logging.Logger,
     reverted_files: set[str] | None = None,
+    visual_baseline: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     """Batched model fixes, then rescan. Raises on a zero-edit digest.
 
@@ -890,7 +993,7 @@ def _apply_model_fix(
     before_digest = _composition_html_digest(project_dir)
     before_snapshot = (
         _snapshot_composition_html(project_dir)
-        if _reject_blanket_allow_enabled()
+        if (_reject_blanket_allow_enabled() or _dirty_snapshot_enabled())
         else None
     )
     prior_reverted = set(reverted_files or ())
@@ -947,6 +1050,7 @@ def _apply_model_fix(
         before_snapshot=before_snapshot,
         scan_output=scan_output,
         reverted_out=reverted_files,
+        visual_baseline=visual_baseline,
     )
 
 
@@ -959,6 +1063,7 @@ def _require_changed_and_rescan(
     before_snapshot: dict[str, str] | None = None,
     scan_output: str | None = None,
     reverted_out: set[str] | None = None,
+    visual_baseline: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     """Zero-edit guard + anti-silencing diff guard + rescan.
 
@@ -1011,6 +1116,13 @@ def _require_changed_and_rescan(
             round_no,
             ", ".join(truncated_labels),
         )
+    dirty = _compute_dirty_frame_indices(
+        project_dir,
+        visual_baseline if visual_baseline is not None else before_snapshot,
+        _snapshot_composition_html(project_dir),
+    )
+    if dirty:
+        return _run_verify(project_dir, logger, dirty_frames=dirty)
     return _run_verify(project_dir, logger)
 
 
@@ -1019,16 +1131,24 @@ def _apply_visual_fix(
     prompt: str,
     round_no: int,
     logger: logging.Logger,
+    visual_baseline: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     """One pixels-fix model turn (no file split), zero-edit guard, then rescan."""
     before_digest = _composition_html_digest(project_dir)
+    before_snapshot = _snapshot_composition_html(project_dir) if _dirty_snapshot_enabled() else None
     rc = _dispatch_fix(project_dir, prompt, round_no, logger, None)
     truncated = ["-"] if rc == TRUNCATED_RC else []
     truncated = _retry_truncated(
         project_dir, before_digest, {"-": (prompt, None)}, truncated, round_no, logger
     )
     return _require_changed_and_rescan(
-        project_dir, before_digest, round_no, logger, truncated_labels=truncated or None
+        project_dir,
+        before_digest,
+        round_no,
+        logger,
+        truncated_labels=truncated or None,
+        before_snapshot=before_snapshot,
+        visual_baseline=visual_baseline,
     )
 
 
@@ -1240,6 +1360,7 @@ def verify_frame(
         )
 
     rc, output = _run_verify(project_dir, logger)
+    visual_baseline = _snapshot_composition_html(project_dir) if _dirty_snapshot_enabled() else None
     reverted_files: set[str] = set()
     for round_no in range(1, max_fix + 1):
         if rc == 0:
@@ -1256,7 +1377,10 @@ def verify_frame(
         # and do not use the mechanical actionable-summary prompt.
         if classify_scan_failure(output) != "visual":
             if auto_overlap_enabled():
-                rc, output = _auto_fix_overlaps(project_dir, rc, output, round_no, logger)
+                rc, output = _auto_fix_overlaps(
+                    project_dir, rc, output, round_no, logger,
+                    visual_baseline=visual_baseline,
+                )
                 if rc == 0:
                     logger.info(
                         "verify-all gate PASS after designed_overlay auto-fix "
@@ -1268,6 +1392,8 @@ def verify_frame(
                     raise RuntimeError(
                         "verify-all infrastructure failure: " + output[-2000:]
                     )
+                if "VISUAL_GATE:" in output and _dirty_snapshot_enabled():
+                    visual_baseline = _snapshot_composition_html(project_dir)
             if classify_scan_failure(output) != "visual":
                 # rc == 1 but nothing actionable → do not burn a model turn
                 # (parser miss / empty playbook). Treat as infrastructure.
@@ -1283,8 +1409,12 @@ def verify_frame(
                 )
                 try:
                     rc, output = _apply_model_fix(
-                        project_dir, output, round_no, logger, reverted_files=reverted_files
+                        project_dir, output, round_no, logger,
+                        reverted_files=reverted_files,
+                        visual_baseline=visual_baseline,
                     )
+                    if (rc == 0 or "VISUAL_GATE:" in output) and _dirty_snapshot_enabled():
+                        visual_baseline = _snapshot_composition_html(project_dir)
                 except RuntimeError as exc:
                     msg = str(exc)
                     if "made no changes" in msg or "truncated:" in msg:
@@ -1304,6 +1434,8 @@ def verify_frame(
                                 round_no,
                             )
                             rc, output = 1, v_out
+                            if _dirty_snapshot_enabled():
+                                visual_baseline = _snapshot_composition_html(project_dir)
                             continue
                     raise
                 continue
@@ -1312,14 +1444,21 @@ def verify_frame(
             round_no,
         )
         prompt = _build_visual_fix_prompt(output, project_dir)
-        rc, output = _apply_visual_fix(project_dir, prompt, round_no, logger)
+        rc, output = _apply_visual_fix(
+            project_dir, prompt, round_no, logger, visual_baseline=visual_baseline
+        )
+        if (rc == 0 or "VISUAL_GATE:" in output) and _dirty_snapshot_enabled():
+            visual_baseline = _snapshot_composition_html(project_dir)
 
     if (
         rc == 1
         and auto_overlap_enabled()
         and classify_scan_failure(output) != "visual"
     ):
-        rc, output = _auto_fix_overlaps(project_dir, rc, output, max_fix + 1, logger)
+        rc, output = _auto_fix_overlaps(
+            project_dir, rc, output, max_fix + 1, logger,
+            visual_baseline=visual_baseline,
+        )
     if rc == 0:
         logger.info("verify-all gate PASS after final rescan — snapshots written")
         return _validate_verify_outputs(project_dir)
