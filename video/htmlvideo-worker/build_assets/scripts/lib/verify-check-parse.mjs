@@ -9,6 +9,9 @@
  *   ✗ #title 2.1:1 (need 4.5:1, t=1.2s)            (Contrast)
  */
 
+import fs from "node:fs";
+import path from "node:path";
+
 const MARK = { error: "✗", warning: "⚠", info: "ℹ" };
 
 export function trunc(s, n = 140) {
@@ -39,14 +42,130 @@ export function relPath(p, root = "") {
 }
 
 /**
+ * Extract `#id` and `.class` selector tokens (excluding runtime caption ids)
+ * for disambiguating which frame owns a finding inside a transition window.
+ */
+function extractSelectorTokens(sel) {
+  const ids = [];
+  const classes = [];
+  const s = String(sel || "").replace(/\[[^\]]*\]/g, "");
+  for (const m of s.matchAll(/#([A-Za-z_-][A-Za-z0-9_-]*)/g)) {
+    if (!/^caption-word-\d+-\d+$/i.test(m[1])) ids.push(m[1]);
+  }
+  for (const m of s.matchAll(/\.([A-Za-z_-][A-Za-z0-9_-]*)/g)) {
+    if (!/^caption-line$/i.test(m[1])) classes.push(m[1]);
+  }
+  return { ids, classes };
+}
+
+function stripNonDomMarkup(html) {
+  return String(html || "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ");
+}
+
+function scoreFrameDomForTokens(markup, { ids, classes }) {
+  if (!markup || (!ids.length && !classes.length)) return 0;
+  let score = 0;
+  for (const id of ids) {
+    const esc = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`\\bid\\s*=\\s*["']${esc}["']`, "i").test(markup)) score += 2;
+  }
+  for (const cls of classes) {
+    const esc = cls.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`\\bclass\\s*=\\s*["'][^"']*\\b${esc}\\b[^"']*["']`, "i").test(markup)) score += 1;
+  }
+  return score;
+}
+
+function resolveOwnerFileByTime(f, file, rangeByFile, frameRanges, loadMarkup) {
+  if (!file || !rangeByFile || !rangeByFile.has(file) || !frameRanges.length) return file;
+  const own = rangeByFile.get(file);
+  const hasRange = typeof f.firstSeen === "number" && typeof f.lastSeen === "number" && f.lastSeen > f.firstSeen;
+  const hasTime = typeof f.time === "number";
+  if (!hasRange && !hasTime) return file;
+
+  let probeTime = null;
+  if (hasRange) {
+    const overlapsOwn =
+      f.firstSeen <= own.end + TRANSITION_POST_PAD && f.lastSeen >= own.start - TRANSITION_PRE_PAD;
+    if (overlapsOwn) return file;
+    probeTime = (f.firstSeen + f.lastSeen) / 2;
+  } else {
+    if (f.time >= own.start - TRANSITION_PRE_PAD && f.time <= own.end + TRANSITION_POST_PAD) {
+      return file;
+    }
+    probeTime = f.time;
+  }
+
+  let candidates = frameRanges.filter((r) => probeTime >= r.start && probeTime <= r.end);
+  if (!candidates.length) {
+    candidates = frameRanges.filter(
+      (r) => probeTime >= r.start - TRANSITION_PRE_PAD && probeTime <= r.end + TRANSITION_POST_PAD,
+    );
+  }
+  if (!candidates.length) return file;
+  if (candidates.length === 1) return candidates[0].file;
+
+  // Multiple active frames (transition overlap window): prefer the candidate
+  // whose DOM actually contains the finding's selector tokens, breaking ties
+  // by distance from frame boundaries.
+  let toks = extractSelectorTokens(f.selector);
+  if (!toks.ids.length && !toks.classes.length) {
+    toks = extractSelectorTokens(f.containerSelector);
+  }
+  let best = candidates[0];
+  let bestScore = -1;
+  let bestMargin = -Infinity;
+  for (const cand of candidates) {
+    const score = (toks.ids.length || toks.classes.length)
+      ? scoreFrameDomForTokens(loadMarkup(cand.file), toks)
+      : 0;
+    const margin = Math.min(probeTime - cand.start, cand.end - probeTime);
+    if (score > bestScore || (score === bestScore && margin > bestMargin)) {
+      best = cand;
+      bestScore = score;
+      bestMargin = margin;
+    }
+  }
+  return best.file;
+}
+
+/**
  * @param {object} json  Parsed `hyperframes check --json` body
- * @param {{ root?: string, truncMsg?: number }} [opts]
+ * @param {{ root?: string, truncMsg?: number, frameStarts?: Map<string, number>, frameRanges?: Array<{ file: string, start: number, end: number }>, frameHtmlByFile?: Map<string, string> }} [opts]
  */
 export function parseCheckJson(json, opts = {}) {
   const root = opts.root || "";
   const n = opts.truncMsg ?? 130;
   const buckets = { errors: [], warns: [], infos: [] };
   if (!json || typeof json !== "object") return buckets;
+  const frameRanges = Array.isArray(opts.frameRanges) ? opts.frameRanges : [];
+  const rangeByFile = frameRanges.length
+    ? new Map(frameRanges.map((r) => [r.file, r]))
+    : null;
+  const frameStarts = opts.frameStarts instanceof Map
+    ? opts.frameStarts
+    : (frameRanges.length ? new Map(frameRanges.map((r) => [r.file, r.start])) : null);
+  const markupCache = new Map();
+  const loadMarkup = (relFile) => {
+    if (markupCache.has(relFile)) return markupCache.get(relFile);
+    let raw = "";
+    if (opts.frameHtmlByFile instanceof Map && opts.frameHtmlByFile.has(relFile)) {
+      raw = opts.frameHtmlByFile.get(relFile) || "";
+    } else if (root) {
+      try {
+        const abs = path.join(root, relFile);
+        if (fs.existsSync(abs)) raw = fs.readFileSync(abs, "utf8");
+      } catch {
+        raw = "";
+      }
+    }
+    const stripped = stripNonDomMarkup(raw);
+    markupCache.set(relFile, stripped);
+    return stripped;
+  };
   for (const [section, val] of Object.entries(json)) {
     if (section === "lint") continue; // lint is handled separately via lint --json
     if (!val || typeof val !== "object" || !Array.isArray(val.findings)) continue;
@@ -61,11 +180,12 @@ export function parseCheckJson(json, opts = {}) {
       const isOverlap = code.includes("overlap");
       const isCanvasOverflow = code === "canvas_overflow";
       const relation = isOverlap ? "overlaps" : "inside";
-      const file = relPath(f.sourceFile || "", root);
+      const rawFile = relPath(f.sourceFile || "", root);
+      const file = resolveOwnerFileByTime(f, rawFile, rangeByFile, frameRanges, loadMarkup);
       let geo = "";
       if (isOverlap || isCanvasOverflow) {
         const parts = [];
-        const frameStart = opts.frameStarts instanceof Map ? opts.frameStarts.get(file) : undefined;
+        const frameStart = frameStarts ? frameStarts.get(file) : undefined;
         const hasLocal = typeof frameStart === "number" && Number.isFinite(frameStart) && frameStart > 0;
         if (typeof f.firstSeen === "number" && typeof f.lastSeen === "number" && f.lastSeen > f.firstSeen) {
           let tStr = `t=${f.firstSeen.toFixed(1)}-${f.lastSeen.toFixed(1)}s`;
@@ -517,6 +637,27 @@ export function frameStartTimes(indexHtml) {
 }
 
 /**
+ * Parse each mounted frame's playback window `[start, start + duration]` from
+ * the assembled root `index.html`, sorted by `start` ascending.
+ * @param {string} indexHtml
+ * @returns {Array<{ file: string, start: number, end: number }>}
+ */
+export function frameTimeRanges(indexHtml) {
+  const ranges = [];
+  for (const m of String(indexHtml || "").matchAll(/<div\b[^>]*>/g)) {
+    const tag = m[0];
+    const srcM = /data-composition-src="([^"]*compositions\/frames\/[^"]+)"/.exec(tag);
+    if (!srcM) continue;
+    const start = Number(/data-start="([\d.]+)"/.exec(tag)?.[1]);
+    const dur = Number(/data-duration="([\d.]+)"/.exec(tag)?.[1]);
+    if (!Number.isFinite(start) || !Number.isFinite(dur) || dur <= 0) continue;
+    const file = srcM[1].replace(/^\.\//, "");
+    ranges.push({ file, start, end: start + dur });
+  }
+  return ranges.sort((a, b) => a.start - b.start);
+}
+
+/**
  * Frame boundary windows from the assembled root ``index.html``.
  * @param {string} indexHtml
  * @returns {Array<[number, number]>}
@@ -596,6 +737,14 @@ export function isBlockingCanvasOverflow(item, windows = [], opts = {}) {
     const bottom = typeof r.bottom === "number"
       ? r.bottom
       : (typeof top === "number" && typeof r.height === "number" ? top + r.height : undefined);
+    // P0-2 (6b249fe8 F3/F4): exempt 100% horizontally off-canvas elements
+    // (spatial-pan-stations / camera-journey off-screen slides cleanly clipped
+    // by `#root { overflow: hidden }`). Edge-straddling text (`left < 0 &&
+    // right > 0` or `left < width && right > width`) and vertical overflow
+    // (`top < 0` / `bottom > height`) remain blocking.
+    if ((typeof right === "number" && right <= 0) || (typeof left === "number" && left >= width)) {
+      return false;
+    }
     const bleeds = [];
     if (typeof left === "number") bleeds.push(-left);
     if (typeof right === "number") bleeds.push(right - width);
@@ -619,8 +768,8 @@ export function splitCanvasOverflow(infos, windows = [], opts = {}) {
         ...info,
         mark: "✗",
         fixHint:
-          info.fixHint
-          || "Remove `white-space: nowrap` from multi-word sentence/headline containers, constrain `max-width` (e.g. <= 84cqw), or reduce font-size so text stays fully inside the composition canvas.",
+          "Constrain container max-width (<= 84cqw), allow wrapping (remove white-space: nowrap), or tighten font-size/gap/line-height so text stays inside the top 83% stage (NEVER reduce padding-bottom into the bottom 17% caption band, and NEVER add data-layout-allow-overflow).",
+        safeFixHint: true,
       });
     } else {
       kept.push(info);
@@ -661,12 +810,91 @@ export function splitEscapedContainer(warns, windows = []) {
         mark: "✗",
         fixHint:
           "Element escaped its container bounds — fix CSS positioning (e.g. `left: 50%; top: 50%` instead of `left: 0` with `xPercent: -50`) or GSAP `cqw`/`cqh` offsets so content stays inside `#stage-card` / parent container (do NOT silence with `data-layout-allow-overflow`).",
+        safeFixHint: true,
       });
     } else {
       kept.push(w);
     }
   }
   return { kept, promoted };
+}
+
+/**
+ * Aggregate per-word `#caption-word-*` duplicates by `(file, code, nonCaptionSelector)`
+ * and select errors fairly across files so no noisy frame masks later frames
+ * behind a hard slice cap (P0-4, 6b249fe8).
+ *
+ * Guarantees at least `minPerFile` errors per failing file before filling up
+ * to `Math.max(maxTotal, distinctFiles * minPerFile)`.
+ * @param {Array<object>} errors
+ * @param {{ maxTotal?: number, minPerFile?: number }} [opts]
+ * @returns {{ items: Array<object>, omitted: number, totalCollapsed: number }}
+ */
+export function selectErrorsForReport(errors, opts = {}) {
+  const list = Array.isArray(errors) ? errors : [];
+  if (!list.length) return { items: [], omitted: 0, totalCollapsed: 0 };
+  const maxTotal = Number.isFinite(opts.maxTotal) ? Math.max(1, opts.maxTotal) : 60;
+  const minPerFile = Number.isFinite(opts.minPerFile) ? Math.max(1, opts.minPerFile) : 5;
+
+  const collapsed = [];
+  const capGroups = new Map();
+  for (const item of list) {
+    const code = String(item?.code || "");
+    const isOverlapOrOcc = code.includes("overlap") || code === "text_occluded";
+    if (isOverlapOrOcc) {
+      const { selector, container } = overlapSides(item);
+      const selCap = sideIsCaptionWord(selector);
+      const conCap = sideIsCaptionWord(container);
+      if (selCap !== conCap) {
+        const nonCap = (selCap ? container : selector) || selector || container;
+        const key = `${item.file || ""}\0${code}\0${nonCap}`;
+        const existing = capGroups.get(key);
+        if (existing) {
+          existing.count += 1;
+          continue;
+        }
+        const rep = { ...item };
+        const entry = { rep, count: 1 };
+        capGroups.set(key, entry);
+        collapsed.push(entry);
+        continue;
+      }
+    }
+    collapsed.push({ rep: item, count: 1 });
+  }
+
+  const normalized = collapsed.map(({ rep, count }) => (
+    count > 1
+      ? { ...rep, msg: `${rep.msg} (×${count} caption words)` }
+      : rep
+  ));
+
+  const fileBuckets = new Map();
+  for (let i = 0; i < normalized.length; i++) {
+    const key = normalized[i].file || "__global__";
+    if (!fileBuckets.has(key)) fileBuckets.set(key, []);
+    fileBuckets.get(key).push(i);
+  }
+
+  const effectiveMax = Math.max(maxTotal, fileBuckets.size * minPerFile);
+  const picked = new Set();
+  for (const indices of fileBuckets.values()) {
+    for (const idx of indices.slice(0, minPerFile)) picked.add(idx);
+  }
+  if (picked.size < effectiveMax) {
+    for (let i = 0; i < normalized.length && picked.size < effectiveMax; i++) {
+      picked.add(i);
+    }
+  }
+  const items = [];
+  for (let i = 0; i < normalized.length; i++) {
+    if (picked.has(i)) items.push(normalized[i]);
+  }
+  return {
+    items,
+    omitted: Math.max(0, normalized.length - items.length),
+    totalCollapsed: normalized.length,
+  };
 }
 
 /**
