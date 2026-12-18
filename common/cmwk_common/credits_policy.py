@@ -97,7 +97,6 @@ class DomainCreditsPolicy:
     enabled: bool = True
     tts: TtsCreditRule = field(default_factory=TtsCreditRule)
     sound: SoundCreditRule = field(default_factory=SoundCreditRule)
-    video_intent_credits: int = 1
     video_create: VideoCreateCreditRule = field(default_factory=VideoCreateCreditRule)
     fixed_module_credits: Mapping[ModuleType, int] = field(default_factory=dict)
 
@@ -108,7 +107,6 @@ DOMAIN_CREDITS_POLICIES: Mapping[str, DomainCreditsPolicy] = {
         enabled=True,
         tts=TtsCreditRule(chars_per_credit=200, min_credits=1),
         sound=SoundCreditRule(credits_per_item=3),
-        video_intent_credits=1,
         video_create=VideoCreateCreditRule(
             duration_credits_map={
                 30: 99,
@@ -134,6 +132,7 @@ DOMAIN_CREDITS_POLICIES: Mapping[str, DomainCreditsPolicy] = {
             ModuleType.VOCAL_REMOVER: 0,
             ModuleType.AUDIO_EXTRACTOR: 0,
             ModuleType.TRANSCRIBE: 0,
+            ModuleType.VIDEO_INTENT: 0,
         },
     ),
     # 对应 caluma-userserver 中尚未接入积分表结构的站点，显式关闭（恒返回 0）
@@ -164,11 +163,6 @@ def estimate_tts_credits(domain: str, text: str, *, modelcat: str = "") -> int:
 def estimate_sound_credits(domain: str, *, num: int = 1, length: int = 15) -> int:
     policy = get_domain_credits_policy(domain)
     return policy.sound.estimate(num=num, length=length) if policy.enabled else 0
-
-
-def estimate_video_intent_credits(domain: str) -> int:
-    policy = get_domain_credits_policy(domain)
-    return policy.video_intent_credits if policy.enabled else 0
 
 
 def estimate_video_credits(domain: str, duration: int) -> int:
