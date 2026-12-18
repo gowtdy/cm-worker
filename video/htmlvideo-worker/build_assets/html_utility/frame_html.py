@@ -345,11 +345,14 @@ TWO_PHASE_A_MAX_TURNS = 20
 # P2-3: hedge any slow frame independently when it shows no Write after HEDGE_AFTER s.
 HEDGE_ENV = "HTMLVIDEO_FRAME_HTML_HEDGE"
 HEDGE_AFTER_ENV = "HTMLVIDEO_FRAME_HTML_HEDGE_AFTER"
+LONG_FRAME_HEDGE_AFTER_ENV = "HTMLVIDEO_FRAME_HTML_LONG_HEDGE_AFTER"
 HEDGE_MAX_OUTPUT_ENV = "HTMLVIDEO_FRAME_HTML_HEDGE_MAX_OUTPUT"
 MAX_HEDGES_ENV = "HTMLVIDEO_FRAME_HTML_MAX_HEDGES"
 HEDGE_EFFORT_ENV = "HTMLVIDEO_FRAME_HTML_HEDGE_EFFORT"
 SLIM_KEEP_SNIPPETS_ENV = "HTMLVIDEO_FRAME_HTML_SLIM_KEEP_SNIPPETS"
 DEFAULT_HEDGE_AFTER = 80
+DEFAULT_LONG_FRAME_HEDGE_AFTER = 100
+LONG_FRAME_DURATION_THRESHOLD_S = 12.0
 DEFAULT_MAX_HEDGES = 9
 DEFAULT_HEDGE_EFFORT = "low"
 HEDGE_POLL_SECONDS = 5
@@ -400,6 +403,42 @@ def _frame_ids(project_dir):
         if name.endswith(".md") and name != FRAME_PACKETS_ROLE
         and not name.endswith(DISPATCH_SUFFIX)
     )
+
+
+_DATA_DURATION_RE = re.compile(r'\bdata-duration="([0-9]+(?:\.[0-9]+)?)"')
+_PACKET_DURATION_RE = re.compile(r"^\s*-\s+duration:\s*([0-9]+(?:\.[0-9]+)?)\s*s?\b", re.M)
+
+
+def _frame_duration_seconds(project_dir: str, frame_id: str) -> float | None:
+    """Return this frame's target duration in seconds from its HTML skeleton or packet."""
+    for path, pat in (
+        (_frame_path(project_dir, frame_id), _DATA_DURATION_RE),
+        (os.path.join(project_dir, FRAME_PACKETS_DIR, f"{frame_id}.md"), _PACKET_DURATION_RE),
+    ):
+        try:
+            with open(path, encoding="utf-8") as f:
+                m = pat.search(f.read(4096))
+            if m:
+                val = float(m.group(1))
+                if val > 0:
+                    return val
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _effective_hedge_after(
+    frame_duration_s: float | None,
+    base_hedge_after: int,
+    long_hedge_after: int = DEFAULT_LONG_FRAME_HEDGE_AFTER,
+    explicit_base_env: bool = False,
+) -> int:
+    """Scale hedge timeout upward for long frames (>12s) unless explicitly pinned via env."""
+    if explicit_base_env:
+        return base_hedge_after
+    if frame_duration_s is not None and frame_duration_s > LONG_FRAME_DURATION_THRESHOLD_S:
+        return max(base_hedge_after, long_hedge_after)
+    return base_hedge_after
 
 
 def _is_rich_skeleton(project_dir: str, frame_id: str) -> bool:
@@ -1178,6 +1217,366 @@ def _fix_delayed_visible_fromto(html: str) -> tuple[str, int]:
     return next_html, count
 
 
+def _read_css_prop(style_text: str, prop: str) -> str | None:
+    val: str | None = None
+    for m in re.finditer(
+        rf"(?:^|;)\s*{re.escape(prop)}\s*:\s*([^;]+)", style_text, re.IGNORECASE
+    ):
+        val = m.group(1).strip()
+    return val
+
+
+def _css_is_zero(val: str | None) -> bool:
+    if not val:
+        return False
+    return bool(re.fullmatch(r"0(?:\.0+)?(?:px|%|vw|vh|cqw|cqh|rem|em)?", val.strip(), re.I))
+
+
+def _style_has_opaque_bg(style_text: str) -> bool:
+    bg = _read_css_prop(style_text, "background-color") or _read_css_prop(style_text, "background")
+    if not bg:
+        return False
+    norm = re.sub(r"\s+", "", bg.lower())
+    if norm in ("transparent", "none"):
+        return False
+    if re.search(r"(?:rgba|hsla)\([^)]*,0(?:\.0+)?\)$", norm):
+        return False
+    return True
+
+
+def _style_looks_full_frame_overlay(style_text: str) -> bool:
+    pos = (_read_css_prop(style_text, "position") or "").lower()
+    if pos not in ("absolute", "fixed"):
+        return False
+    covers = _css_is_zero(_read_css_prop(style_text, "inset")) or (
+        _css_is_zero(_read_css_prop(style_text, "top"))
+        and _css_is_zero(_read_css_prop(style_text, "right"))
+        and _css_is_zero(_read_css_prop(style_text, "bottom"))
+        and _css_is_zero(_read_css_prop(style_text, "left"))
+    )
+    return covers and _style_has_opaque_bg(style_text)
+
+
+def _style_has_hidden_initial_state(style_text: str) -> bool:
+    op = _read_css_prop(style_text, "opacity")
+    if op is not None:
+        try:
+            if float(op) == 0.0:
+                return True
+        except ValueError:
+            pass
+    if (_read_css_prop(style_text, "visibility") or "").lower() == "hidden":
+        return True
+    if (_read_css_prop(style_text, "display") or "").lower() == "none":
+        return True
+    return False
+
+
+def _gsap_vars_hidden(vars_src: str) -> bool:
+    if re.search(r"\b(?:opacity|autoAlpha)\s*:\s*0(?:\.0+)?(?![.\d])", vars_src):
+        return True
+    if re.search(r"\bvisibility\s*:\s*['\"]hidden['\"]", vars_src, re.I):
+        return True
+    if re.search(r"\bdisplay\s*:\s*['\"]none['\"]", vars_src, re.I):
+        return True
+    return False
+
+
+def _gsap_vars_visible(vars_src: str) -> bool:
+    if re.search(r"\b(?:opacity|autoAlpha)\s*:\s*(?:0?\.[1-9]\d*|[1-9]\d*(?:\.\d+)?)\b", vars_src):
+        return True
+    if re.search(r"\bvisibility\s*:\s*['\"](?:visible|inherit)['\"]", vars_src, re.I):
+        return True
+    disp_m = re.search(r"\bdisplay\s*:\s*['\"]([^'\"]+)['\"]", vars_src, re.I)
+    if disp_m and disp_m.group(1).strip().lower() != "none":
+        return True
+    return False
+
+
+def _fix_fullscreen_overlay_starts_visible(html: str) -> tuple[str, int]:
+    """Deterministically inject CSS `opacity: 0;` on full-frame overlay layers
+    animated via GSAP `set`/`to`/`fromTo` that lack an initial hidden state
+    (P0-5, 6b249fe8 F5 `.luojia-tilemac`), preventing `@hyperframes/lint`
+    `gsap_fullscreen_overlay_starts_visible` from burning verify Round 1.
+
+    Intentionally skips `.from(..., { opacity: 0 })` overlays because adding
+    CSS `opacity: 0;` to a `.from()` target would tween 0 -> 0 (invisible);
+    those are caught by `frame-selfcheck.mjs` instead.
+    """
+    style_blocks = list(_STYLE_BLOCK_RE.finditer(html))
+    script_blocks = list(_INLINE_SCRIPT_BLOCK_RE.finditer(html))
+    if not style_blocks or not script_blocks:
+        return html, 0
+
+    style_rules: dict[str, str] = {}
+    for sb in style_blocks:
+        css_clean = _CSS_COMMENT_OR_CODE_RE.sub(" ", sb.group(2))
+        for rm in re.finditer(r"([^{}@]+)\{([^{}]+)\}", css_clean):
+            body = rm.group(2)
+            for raw_sel in rm.group(1).split(","):
+                tok = raw_sel.strip()
+                if re.fullmatch(r"[#.][A-Za-z0-9_-]+", tok):
+                    style_rules[tok] = f"{style_rules.get(tok, '')};{body}"
+
+    # Collect inline JS (excluding hf-runtime helper & comments)
+    js_parts: list[str] = []
+    for sb in script_blocks:
+        body = _HF_RUNTIME_BLOCK_RE.sub(" ", sb.group(2))
+        body = re.sub(r"/\*[\s\S]*?\*/", " ", body)
+        body = re.sub(r"(?<!:)//[^\n]*", " ", body)
+        js_parts.append(body)
+    all_js = "\n".join(js_parts)
+    if not all_js.strip():
+        return html, 0
+
+    label_times = {lm.group(1): float(lm.group(2)) for lm in _ADD_LABEL_RE.finditer(all_js)}
+
+    def _resolve_pos(raw: str | None) -> float | None:
+        if raw is None:
+            return None
+        t = raw.strip()
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", t):
+            return float(t)
+        qm = re.fullmatch(r"['\"]([^'\"]+)['\"]", t)
+        if qm and qm.group(1) in label_times:
+            return label_times[qm.group(1)]
+        return None
+
+    # Resolve DOM variable aliases (`const tilemac = document.querySelector(".luojia-tilemac")`)
+    var_aliases: dict[str, list[str]] = {}
+    for vm in re.finditer(
+        r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:Array\.from\s*\(\s*)?document\.getElementById\s*\(\s*['\"]([^'\"]+)['\"]\s*\)",
+        all_js,
+    ):
+        var_aliases[vm.group(1)] = [f"#{vm.group(2).strip()}"]
+    for vm in re.finditer(
+        r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:Array\.from\s*\(\s*|\[\s*\.\.\.)?document\.getElementsByClassName\s*\(\s*['\"]([^'\"]+)['\"]\s*\)",
+        all_js,
+    ):
+        var_aliases[vm.group(1)] = [f".{vm.group(2).strip()}"]
+    for vm in re.finditer(
+        r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:Array\.from\s*\(\s*|\[\s*\.\.\.)?document\.querySelector(?:All)?\s*\(\s*['\"]([^'\"]+)['\"]\s*\)",
+        all_js,
+    ):
+        var_aliases[vm.group(1)] = re.findall(r"[#.][A-Za-z0-9_-]+", vm.group(2))
+    for vm in re.finditer(
+        r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*['\"]([#.][^'\"]+)['\"]",
+        all_js,
+    ):
+        var_aliases.setdefault(vm.group(1), re.findall(r"[#.][A-Za-z0-9_-]+", vm.group(2)))
+
+    def _expand_tokens(expr: str) -> set[str]:
+        s = expr.strip()
+        toks: set[str] = set()
+        if not s:
+            return toks
+        qm = re.fullmatch(r"(['\"`])([\s\S]+)\1", s)
+        if qm:
+            toks.update(re.findall(r"[#.][A-Za-z0-9_-]+", qm.group(2)))
+            return toks
+        if s.startswith("[") and s.endswith("]"):
+            for part in s[1:-1].split(","):
+                toks.update(_expand_tokens(part))
+            return toks
+        if re.fullmatch(r"[A-Za-z_$][\w$]*", s) and s in var_aliases:
+            toks.update(var_aliases[s])
+        return toks
+
+    # Parse GSAP visibility events
+    vis_events: list[dict] = []
+    call_re = re.compile(r"\b(tl|timeline|gsap)\.(set|to|from|fromTo)\s*\(")
+    for cm in call_re.finditer(all_js):
+        callee, method = cm.group(1), cm.group(2)
+        depth = 1
+        in_str: str | None = None
+        args: list[str] = []
+        arg_start = cm.end()
+        i = cm.end()
+        while i < len(all_js) and depth > 0:
+            ch = all_js[i]
+            if in_str:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+                i += 1
+                continue
+            if ch in ("'", '"', "`"):
+                in_str = ch
+            elif ch in ("(", "{", "["):
+                depth += 1
+            elif ch in (")", "}", "]"):
+                depth -= 1
+                if depth == 0:
+                    args.append(all_js[arg_start:i].strip())
+                    break
+            elif ch == "," and depth == 1:
+                args.append(all_js[arg_start:i].strip())
+                arg_start = i + 1
+            i += 1
+        if depth != 0 or len(args) < 2:
+            continue
+        toks = _expand_tokens(args[0])
+        if not toks:
+            continue
+        if method == "fromTo":
+            if len(args) < 3:
+                continue
+            from_v, to_v = args[1], args[2]
+            pos = _resolve_pos(args[3]) if len(args) >= 4 else 0.0
+            if pos is None:
+                pos = 0.0
+            imm_false = bool(re.search(r"\bimmediateRender\s*:\s*false\b", to_v))
+            if _gsap_vars_hidden(from_v) and not imm_false:
+                vis_events.append({
+                    "tokens": toks, "method": "set", "pos": 0.0,
+                    "hidden": True, "visible": False,
+                })
+            if _gsap_vars_visible(to_v) or _gsap_vars_hidden(to_v):
+                vis_events.append({
+                    "tokens": toks, "method": method, "pos": pos,
+                    "hidden": _gsap_vars_hidden(to_v),
+                    "visible": _gsap_vars_visible(to_v),
+                })
+        else:
+            vars_v = args[1]
+            pos = 0.0 if callee == "gsap" else (_resolve_pos(args[2]) if len(args) >= 3 else 0.0)
+            if pos is None:
+                pos = 0.0
+            hid = _gsap_vars_hidden(vars_v)
+            vis = (method == "from" and hid) or (method != "from" and _gsap_vars_visible(vars_v))
+            if hid or vis:
+                vis_events.append({
+                    "tokens": toks, "method": method, "pos": pos,
+                    "hidden": hid and method != "from",
+                    "visible": vis,
+                })
+
+    if not vis_events:
+        return html, 0
+
+    tpl_body = _STYLE_BLOCK_RE.sub(" ", html)
+    tpl_body = _INLINE_SCRIPT_BLOCK_RE.sub(" ", tpl_body)
+    tpl_body = re.sub(r"<!--[\s\S]*?-->", " ", tpl_body)
+
+    selectors_to_hide: list[str] = []
+    seen_targets: set[str] = set()
+    for tm in re.finditer(r"<([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*)>", tpl_body):
+        attrs = tm.group(2)
+        id_m = re.search(r'\bid\s*=\s*["\']([^"\']+)["\']', attrs, re.I)
+        cls_m = re.search(r'\bclass\s*=\s*["\']([^"\']+)["\']', attrs, re.I)
+        inline_m = re.search(r'\bstyle\s*=\s*["\']([^"\']*)["\']', attrs, re.I)
+        sels: list[str] = []
+        if id_m:
+            id_val = id_m.group(1).strip()
+            if id_val == "root":
+                continue
+            sels.append(f"#{id_val}")
+        if cls_m:
+            for c in cls_m.group(1).split():
+                if c:
+                    sels.append(f".{c}")
+        if not sels:
+            continue
+        combined_style = ";".join(
+            [inline_m.group(1) if inline_m else ""]
+            + [style_rules[s] for s in sels if s in style_rules]
+        )
+        if not _style_looks_full_frame_overlay(combined_style):
+            continue
+        if _style_has_hidden_initial_state(combined_style):
+            continue
+        matched_events = sorted(
+            [ev for ev in vis_events if any(s in ev["tokens"] for s in sels)],
+            key=lambda ev: ev["pos"],
+        )
+        if not matched_events:
+            continue
+        if any(ev["pos"] <= 0.05 and ev["hidden"] for ev in matched_events):
+            continue
+        first_visible = next((ev for ev in matched_events if ev["visible"]), None)
+        if first_visible is None:
+            continue
+        # Never auto-inject CSS opacity: 0 on a `.from()` target (would tween 0 -> 0).
+        if first_visible["method"] == "from":
+            continue
+        later_hidden = any(
+            ev["pos"] >= first_visible["pos"] and ev["hidden"] for ev in matched_events
+        )
+        if not later_hidden and first_visible["pos"] <= 0.05:
+            continue
+        # Choose a selector that has a simple CSS rule in <style>
+        target_sel = next(
+            (s for s in sels if s in first_visible["tokens"] and s in style_rules),
+            next((s for s in sels if s in style_rules), None),
+        )
+        if target_sel and target_sel not in seen_targets:
+            seen_targets.add(target_sel)
+            selectors_to_hide.append(target_sel)
+
+    if not selectors_to_hide:
+        return html, 0
+
+    count = 0
+    hide_set = set(selectors_to_hide)
+
+    def _fix_style(m):
+        nonlocal count
+        open_tag, body, close_tag = m.group(1), m.group(2), m.group(3)
+
+        def _rule_rep(rm):
+            nonlocal count
+            sel_head, decls = rm.group(1), rm.group(2)
+            sel_tok = sel_head.strip()
+            if sel_tok not in hide_set:
+                return rm.group(0)
+            if _style_has_hidden_initial_state(decls):
+                return rm.group(0)
+            hide_set.discard(sel_tok)
+            count += 1
+            if "\n" in decls:
+                indent_m = re.search(r"\n([ \t]+)\S", decls)
+                indent = indent_m.group(1) if indent_m else "    "
+                return f"{sel_head}{{\n{indent}opacity: 0;{decls}}}"
+            return f"{sel_head}{{ opacity: 0; {decls.strip()} }}"
+
+        next_body = re.sub(
+            r"([#.][A-Za-z0-9_-]+[ \t]*)\{([^{}]+)\}", _rule_rep, body
+        )
+        return open_tag + next_body + close_tag
+
+    return _STYLE_BLOCK_RE.sub(_fix_style, html), count
+
+
+_HEADING_TAG_RE = re.compile(r"(<h[12]\b[^>]*>)([\s\S]*?)(</h[12]>)", re.I)
+_TRAILING_HEADING_COMMA_RE = re.compile(
+    r"(\S)\s*[,，](\s*(?:</(?:span|em|strong|i|b|u|mark|small)>\s*)*)$",
+    re.I,
+)
+
+
+def _strip_dangling_heading_commas(html: str) -> tuple[str, int]:
+    """Strip stray trailing commas on standalone `<h1>`/`<h2>` headings.
+
+    Visual Phase B prose occasionally puts an American-English clause comma
+    inside quotes (e.g. `headline "Fields at the top," its final word...`),
+    which frame_html copies verbatim into `<h1>Fields at the top,</h1>`.
+    """
+    count = 0
+
+    def _fix_heading(m: re.Match) -> str:
+        nonlocal count
+        open_tag, inner, close_tag = m.group(1), m.group(2), m.group(3)
+        new_inner, n = _TRAILING_HEADING_COMMA_RE.subn(r"\1\2", inner, count=1)
+        if n:
+            count += 1
+            return open_tag + new_inner + close_tag
+        return m.group(0)
+
+    return _HEADING_TAG_RE.sub(_fix_heading, html), count
+
+
 def _normalize_frame_html(html: str) -> tuple[str, list[str]]:
     """Deterministic pre-selfcheck cleanup for mechanical hedge/worker typos."""
     notes: list[str] = []
@@ -1202,6 +1601,12 @@ def _normalize_frame_html(html: str) -> tuple[str, list[str]]:
     out, n_cardbg = _lock_stage_card_background(out)
     if n_cardbg:
         notes.append(f"stage-card-bg-lock={n_cardbg}")
+    out, n_overlay = _fix_fullscreen_overlay_starts_visible(out)
+    if n_overlay:
+        notes.append(f"fullscreen-overlay-initial-hide={n_overlay}")
+    out, n_comma = _strip_dangling_heading_commas(out)
+    if n_comma:
+        notes.append(f"heading-trailing-comma-strip={n_comma}")
     return out, notes
 
 
@@ -1944,7 +2349,20 @@ def _build_frame_html_driver_pipeline(project_dir, logger):
     two_phase = _env_on(TWO_PHASE_ENV, default=False) and skeleton_mode
     text_out_on = _env_on(TEXT_OUT_ENV, default=True) and not two_phase
     hedge_on = _env_on(HEDGE_ENV, default=True)
+    explicit_hedge_env = bool(os.environ.get(HEDGE_AFTER_ENV, "").strip())
     hedge_after = _env_positive_int(HEDGE_AFTER_ENV, DEFAULT_HEDGE_AFTER, env_logger)
+    long_hedge_after = _env_positive_int(
+        LONG_FRAME_HEDGE_AFTER_ENV, DEFAULT_LONG_FRAME_HEDGE_AFTER, env_logger
+    )
+    frame_hedge_after = {
+        fid: _effective_hedge_after(
+            _frame_duration_seconds(project_dir, fid),
+            hedge_after,
+            long_hedge_after,
+            explicit_base_env=explicit_hedge_env,
+        )
+        for fid in frame_ids
+    }
     hedge_max_output = str(_env_positive_int(
         HEDGE_MAX_OUTPUT_ENV, int(HEDGE_MAX_OUTPUT), env_logger))
     max_hedges = _env_positive_int(MAX_HEDGES_ENV, DEFAULT_MAX_HEDGES, env_logger)
@@ -2119,7 +2537,8 @@ def _build_frame_html_driver_pipeline(project_dir, logger):
             fid = info["fid"]
             if fid in hedged or fid in races or fid in ok_set:
                 continue
-            if info["mode"] == "salvage" or now - info["started"] < hedge_after:
+            fid_hedge_after = frame_hedge_after.get(fid, hedge_after)
+            if info["mode"] == "salvage" or now - info["started"] < fid_hedge_after:
                 continue
             if _file_hash(_frame_path(project_dir, fid)) != info["hash0"]:
                 continue  # the primary already wrote — no hedge
