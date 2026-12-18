@@ -771,14 +771,14 @@ async def video_intent_endpoint(request: Request):
         logger, json_post_raw, content, uri, reqid, first_ip, real_ip, uid, email, referer,
     )
     if ret != RetCode.OK:
-        logger.warning(f'video_intent, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} validate_video_intent_params failed: {msg}')
+        logger.warning(f'video_intent, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} content:{content} validate_video_intent_params failed: {msg}')
         return gen_res_dict(ret, msg)
     source = video_params["source"]
     sign_text = video_params["sign_text"]
 
     ret, msg = validate_signature(logger, timestamp, signature, sign_text, datetime, reqid, first_ip, real_ip, uid, email, ModuleType.VIDEO_INTENT)
     if ret != RetCode.OK:
-        logger.warning(f'video_intent, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} source:{source} validate_signature failed: {msg}')
+        logger.warning(f'video_intent, reqid:{reqid} domain:{domain} real_ip:{real_ip} uid:{uid} email:{email} source:{source} content:{content} validate_signature failed: {msg}')
         return gen_res_dict(ret, msg)
 
     required_credits = estimate_video_intent_credits(domain) if is_credits_enabled(domain) else 0
@@ -791,7 +791,7 @@ async def video_intent_endpoint(request: Request):
     if ret != RetCode.OK:
         logger.info(
             f'video_intent, reqid:{reqid} domain:{domain} first_ip:{first_ip} real_ip:{real_ip} uid:{uid} email:{email} '
-            f'islogin:{login} subscript:{subscript} required_credits:{required_credits} ret:{ret}, msg:{msg}'
+            f'islogin:{login} subscript:{subscript} required_credits:{required_credits} content:{content} ret:{ret}, msg:{msg}'
         )
         return gen_res_dict(ret, msg, auth_info)
 
@@ -822,7 +822,7 @@ async def video_intent_endpoint(request: Request):
     logger.info(
         f'video_intent, reqid:{reqid}, domain:{domain}, islogin:{login}, subscript:{subscript}, credits_cost:{credits_cost}, '
         f'first_ip:{first_ip}, real_ip:{real_ip}, uid:{uid}, email:{email}, refer:{referer}, source:{source}, uri:{uri}, '
-        f'content length:{len(content)}, ret:{ret}'
+        f'content length:{len(content)}, content:{content}, ret:{ret}'
     )
     return res
 
