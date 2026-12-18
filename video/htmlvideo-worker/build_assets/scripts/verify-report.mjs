@@ -39,10 +39,12 @@ import {
   findingsPayload,
   FINDINGS_JSON_PREFIX,
   frameStartTimes,
+  frameTimeRanges,
   transitionWindows,
   splitSharedStageCrossfade,
   splitCanvasOverflow,
   splitEscapedContainer,
+  selectErrorsForReport,
 } from "./lib/verify-check-parse.mjs";
 import { matchKnownFailures, renderPrompt } from "./known-failures.mjs";
 
@@ -211,10 +213,11 @@ if (check.error) {
   const indexPath = path.join(videodir, "index.html");
   const indexHtml = fs.existsSync(indexPath) ? fs.readFileSync(indexPath, "utf8") : "";
   const frameStarts = indexHtml ? frameStartTimes(indexHtml) : new Map();
+  const frameRanges = indexHtml ? frameTimeRanges(indexHtml) : [];
   const json = checkJson;
   const contradictionOpts = {};
   if (json) {
-    chk = parseCheckJson(json, { root: videodir, frameStarts });
+    chk = parseCheckJson(json, { root: videodir, frameStarts, frameRanges });
     checkParseMode = "json";
     contradictionOpts.declaredErrorCount = jsonDeclaredErrorCount(json);
     contradictionOpts.lintErrorCount = jsonLintErrorCount(json);
@@ -271,7 +274,7 @@ if (check.error) {
     if (promoted.length) {
       chk.infos = kept;
       chk.errors.push(...promoted);
-      say(`  ✗ promoted ${promoted.length} real canvas_overflow finding(s) from info to error`);
+      say(`  ℹ promoted ${promoted.length} real canvas_overflow finding(s) from info to error`);
     }
   }
   // S1-3: Promote non-transition, non-decorative `escaped_container` warnings
@@ -284,7 +287,7 @@ if (check.error) {
     if (promoted.length) {
       chk.warns = kept;
       chk.errors.push(...promoted);
-      say(`  ✗ promoted ${promoted.length} real escaped_container finding(s) from warning to error`);
+      say(`  ℹ promoted ${promoted.length} real escaped_container finding(s) from warning to error`);
     }
   }
   // Shared-stage crossfade self-overlaps are unfixable in any single frame
@@ -309,22 +312,34 @@ if (check.error) {
   );
   // Use "in <file>" — never "@path". Claude Code treats @mentions as file
   // attachments and auto-injects whole HTML into the fix prompt (~70KB).
-  const printGroup = (list) => {
+  const printGroup = (list, omitted = 0) => {
     for (const c of list) {
       const tag = isCaptionFP(c) ? "  (expected false-positive — see known-failures caption-text-box-overflow)" : "";
       // Render the CLI's own fixHint for codes the catalog doesn't own
       // (content_overlap & text_occluded fixHints suggest generic allow-*
-      // opt-outs for every finding, so skip them — the catalog triages precisely).
-      const hint = c.fixHint && !["content_overlap", "text_occluded"].includes(c.code)
-        ? `  [hint: ${trunc(c.fixHint, 200)}]`
+      // opt-outs for every finding, so skip them; canvas_overflow &
+      // escaped_container only render our safe overridden fixHint, never raw
+      // CLI hints that suggest data-layout-allow-overflow).
+      const suppressedCode =
+        ["content_overlap", "text_occluded"].includes(c.code)
+        || (["canvas_overflow", "escaped_container"].includes(c.code) && c.safeFixHint !== true);
+      const hint = c.fixHint && !suppressedCode
+        ? `  [hint: ${trunc(c.fixHint, 300)}]`
         : "";
       const where = c.file ? ` in ${c.file}` : "";
       say(`  ${c.mark} [${c.section}] ${c.code}${where} — ${c.msg}${hint}${tag}`);
     }
-    if (list.length > 20) say(`    …+${list.length - 20} more`);
+    if (omitted > 0) say(`    …+${omitted} more`);
   };
-  if (chk.errors.length) { say("  errors:"); printGroup(chk.errors.slice(0, 20)); }
-  if (chk.warns.length) { say("  warnings:"); printGroup(chk.warns.slice(0, 20)); }
+  if (chk.errors.length) {
+    say("  errors:");
+    const selected = selectErrorsForReport(chk.errors, { maxTotal: 60, minPerFile: 5 });
+    printGroup(selected.items, selected.omitted);
+  }
+  if (chk.warns.length) {
+    say("  warnings:");
+    printGroup(chk.warns.slice(0, 20), Math.max(0, chk.warns.length - 20));
+  }
   if (chk.infos.length) {
     const agg = new Map();
     for (const c of chk.infos) agg.set(c.code, (agg.get(c.code) || 0) + 1);
