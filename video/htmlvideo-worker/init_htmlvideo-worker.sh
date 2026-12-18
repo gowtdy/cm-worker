@@ -18,7 +18,7 @@ sudo mkdir -p /home/aigc/data/ssh_control/htmlvideo-worker
 sudo chown -R aigc:aigc /home/aigc/data/ssh_control/htmlvideo-worker
 sudo chmod -R 755 /home/aigc/data/ssh_control/htmlvideo-worker
 
-sudo mkdir -R /home/aigc/data/agent/gemini/antigravity-cli
+sudo mkdir -p /home/aigc/data/agent/gemini/antigravity-cli
 sudo chown -R aigc:aigc /home/aigc/data/agent/gemini/antigravity-cli
 sudo chmod -R 755 /home/aigc/data/agent/gemini/antigravity-cli
 
