@@ -1273,15 +1273,240 @@ class VerifySoftFailDegradedPassTest(unittest.TestCase, _ProjectMixin):
         self.assertEqual(data["findings"][0]["code"], "content_overlap")
 
     def test_caption_keepout_overlap_blocks_soft_fail(self):
-        scan = self._soft_scan(real_collision=[{
+        # P0-6: single-frame caption overlap is allowed by default (<= 2 caption frames)
+        # so visual pixel gate can decide, while >2 caption frames or max_caption_frames=0 blocks.
+        one_frame = [{
             "file": "compositions/frames/07-sell.html",
             "code": "content_overlap",
             "selector": "div.cap-sub",
             "container": "#caption-word-12-0",
-        }])
-        ok, reason, _ = v.evaluate_soft_fail(scan)
-        self.assertFalse(ok)
-        self.assertIn("caption_keepout", reason)
+        }]
+        ok_strict, reason_strict, _ = v.evaluate_soft_fail(
+            self._soft_scan(real_collision=one_frame),
+            max_caption_frames=0,
+        )
+        self.assertFalse(ok_strict)
+        self.assertIn("caption_keepout", reason_strict)
+
+        ok_one, detail_one, rows_one = v.evaluate_soft_fail(
+            self._soft_scan(real_collision=one_frame)
+        )
+        self.assertTrue(ok_one, detail_one)
+        self.assertEqual(len(rows_one), 1)
+        self.assertTrue(rows_one[0]["is_caption_keepout"])
+
+        three_cap_frames = [
+            {
+                "file": f"compositions/frames/0{i}.html",
+                "code": "content_overlap",
+                "selector": "span.footer-tag",
+                "container": f"#caption-word-{i}-0",
+            }
+            for i in (1, 2, 3)
+        ]
+        ok_three, reason_three, _ = v.evaluate_soft_fail(
+            self._soft_scan(real_collision=three_cap_frames),
+            max_frames=5,
+            max_errors=5,
+        )
+        self.assertFalse(ok_three)
+        self.assertIn("caption_keepout_frames=3>2", reason_three)
+
+    def test_p06_dedup_collapses_per_word_caption_overlaps(self):
+        # Reproduces 2026-12-18 6b249fe8 F7: 2 elements overlapping 26 caption words.
+        rows = []
+        for idx in range(13):
+            rows.append({
+                "file": "compositions/frames/07-breadth-of-study.html",
+                "code": "content_overlap",
+                "selector": "span.open-mark",
+                "container": f"#caption-word-128-{idx}",
+            })
+            rows.append({
+                "file": "compositions/frames/07-breadth-of-study.html",
+                "code": "content_overlap",
+                "selector": f"#caption-word-129-{idx}",
+                "container": "span.open-label",
+            })
+        ok, detail, unique_rows = v.evaluate_soft_fail(
+            self._soft_scan(real_collision=rows),
+            total_frames=12,
+        )
+        self.assertTrue(ok, detail)
+        self.assertEqual(len(unique_rows), 2)
+        self.assertEqual(sum(r["raw_occurrences"] for r in unique_rows), 26)
+        self.assertIn("×13", detail)
+
+    def test_p06_dynamic_thresholds_scale_with_total_frames(self):
+        # 16-frame video: 25% cap = 4 unique defects / 4 frames.
+        four_frames_four_defects = [
+            {
+                "file": f"compositions/frames/0{i}.html",
+                "code": "canvas_overflow",
+                "section": "Layout",
+                "selector": f"#el-{i}",
+                "container": "#root",
+            }
+            for i in range(1, 5)
+        ]
+        scan_4 = self._soft_scan(
+            real_collision=[],
+            other_check_errors=4,
+            non_overlap_errors=four_frames_four_defects,
+        )
+        ok_default, _, _ = v.evaluate_soft_fail(scan_4)
+        self.assertFalse(ok_default)
+        ok_scaled, detail_scaled, unique_rows = v.evaluate_soft_fail(scan_4, total_frames=16)
+        self.assertTrue(ok_scaled, detail_scaled)
+        self.assertEqual(len(unique_rows), 4)
+
+        five_frames = four_frames_four_defects + [{
+            "file": "compositions/frames/05.html",
+            "code": "canvas_overflow",
+            "section": "Layout",
+            "selector": "#el-5",
+            "container": "#root",
+        }]
+        scan_5 = self._soft_scan(
+            real_collision=[],
+            other_check_errors=5,
+            non_overlap_errors=five_frames,
+        )
+        ok_5, reason_5, _ = v.evaluate_soft_fail(scan_5, total_frames=16)
+        self.assertFalse(ok_5)
+        self.assertIn("too_many_errors=5>4", reason_5)
+
+    def test_p06_best_round_rollback_restores_regressed_frame_and_degrades(self):
+        f7_path = os.path.join(self.d, "compositions", "frames", "07-breadth-of-study.html")
+        orig_html = "<template><div id='root' style='padding-bottom:17cqh'>clean-r2</div></template>\n"
+        bad_html = "<template><div id='root' style='padding-bottom:4cqh'>broken-r3</div></template>\n"
+        with open(f7_path, "w", encoding="utf-8") as fh:
+            fh.write(orig_html)
+
+        pre_scan = self._soft_scan(
+            real_collision=[],
+            other_check_errors=2,
+            non_overlap_errors=[
+                {
+                    "file": "compositions/frames/07-breadth-of-study.html",
+                    "code": "canvas_overflow",
+                    "section": "Layout",
+                    "selector": "p.kicker",
+                    "container": "#root",
+                },
+                {
+                    "file": "compositions/frames/07-breadth-of-study.html",
+                    "code": "canvas_overflow",
+                    "section": "Layout",
+                    "selector": "#hline1",
+                    "container": "#root",
+                },
+            ],
+        )
+        regressed_scan = self._soft_scan(
+            real_collision=[
+                {
+                    "file": "compositions/frames/07-breadth-of-study.html",
+                    "code": "content_overlap",
+                    "selector": "span.open-label",
+                    "container": f"#caption-word-128-{i}",
+                }
+                for i in range(10)
+            ],
+        )
+
+        def worker_breaks_f7(project_dir, prompt, logger, label, max_output=None):
+            with open(f7_path, "w", encoding="utf-8") as fh:
+                fh.write(bad_html)
+            return 0
+
+        with mock.patch.dict(os.environ, {"HTMLVIDEO_VERIFY_FIX_ROUNDS": "1"}, clear=False), \
+             mock.patch.object(v, "_run_verify", side_effect=[(1, pre_scan), (1, regressed_scan)]) as rv, \
+             mock.patch.object(v, "_run_fix_worker", side_effect=worker_breaks_f7), \
+             mock.patch.object(v, "_run_visual_only", return_value=(0, "VISUAL_GATE: PASS\n")) as vis, \
+             self.assertLogs("test.verify.softfail", level="WARNING") as logs:
+            os.environ.pop("HTMLVIDEO_VERIFY_SOFT_FAIL_MAX_ERRORS", None)
+            out = v.verify_frame(self.d, self.logger)
+
+        self.assertEqual(out, self.sheet)
+        # Full rollback reuses pre_scan without a 3rd verify subprocess call
+        self.assertEqual(rv.call_count, 2)
+        vis.assert_called_once()
+        # Disk file restored to pre-round clean HTML
+        with open(f7_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), orig_html)
+        self.assertTrue(any("VERIFY_BEST_ROUND_ROLLBACK" in m for m in logs.output))
+        self.assertTrue(any("VERIFY_DEGRADED_PASS" in m for m in logs.output))
+        with open(os.path.join(self.d, v.DEGRADED_MARKER_FILENAME), encoding="utf-8") as fh:
+            marker = json.load(fh)
+        self.assertEqual(marker["unique_count"], 2)
+        self.assertEqual(marker["raw_count"], 2)
+        self.assertEqual(marker["rolled_back_frames"], ["compositions/frames/07-breadth-of-study.html"])
+
+    def test_p06_partial_rollback_keeps_improved_frame_and_reverts_only_regressed(self):
+        f5_path = os.path.join(self.d, "compositions", "frames", "05-price.html")
+        f7_path = os.path.join(self.d, "compositions", "frames", "07-sell.html")
+        with open(f5_path, "w", encoding="utf-8") as fh:
+            fh.write("<template>f5-before</template>\n")
+        with open(f7_path, "w", encoding="utf-8") as fh:
+            fh.write("<template>f7-before</template>\n")
+
+        pre_scan = self._soft_scan(real_collision=[
+            {"file": "compositions/frames/05-price.html", "code": "content_overlap",
+             "selector": "#p1", "container": "#p2"},
+            {"file": "compositions/frames/07-sell.html", "code": "content_overlap",
+             "selector": "#s1", "container": "#s2"},
+        ])
+        # After round 1: f5 fixed (0 errors), f7 regressed to caption overlap
+        mid_scan = self._soft_scan(real_collision=[
+            {"file": "compositions/frames/07-sell.html", "code": "content_overlap",
+             "selector": "#s1", "container": "#caption-word-5-0"},
+        ])
+        # Post-rollback rescan reflects kept f5 fix + restored f7
+        post_scan = self._soft_scan(real_collision=[
+            {"file": "compositions/frames/07-sell.html", "code": "content_overlap",
+             "selector": "#s1", "container": "#s2"},
+        ])
+
+        def worker_edits_both(project_dir, prompt, logger, label, max_output=None):
+            with open(f5_path, "w", encoding="utf-8") as fh:
+                fh.write("<template>f5-fixed</template>\n")
+            with open(f7_path, "w", encoding="utf-8") as fh:
+                fh.write("<template>f7-broken</template>\n")
+            return 0
+
+        with mock.patch.dict(os.environ, {"HTMLVIDEO_VERIFY_FIX_ROUNDS": "1"}, clear=False), \
+             mock.patch.object(v, "_run_verify", side_effect=[(1, pre_scan), (1, mid_scan), (1, post_scan)]) as rv, \
+             mock.patch.object(v, "_run_fix_worker", side_effect=worker_edits_both), \
+             mock.patch.object(v, "_run_visual_only", return_value=(0, "VISUAL_GATE: PASS\n")):
+            os.environ.pop("HTMLVIDEO_VERIFY_SOFT_FAIL_MAX_ERRORS", None)
+            out = v.verify_frame(self.d, self.logger)
+
+        self.assertEqual(out, self.sheet)
+        self.assertEqual(rv.call_count, 3)
+        with open(f5_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "<template>f5-fixed</template>\n")
+        with open(f7_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "<template>f7-before</template>\n")
+
+    def test_p06_rollback_never_reverts_lint_fix_opening_layout_check(self):
+        f5_path = os.path.join(self.d, "compositions", "frames", "05-price.html")
+        before_snap = {"compositions/frames/05-price.html": "<template>before</template>"}
+        after_snap = {"compositions/frames/05-price.html": "<template>after</template>"}
+        with open(f5_path, "w", encoding="utf-8") as fh:
+            fh.write(after_snap["compositions/frames/05-price.html"])
+
+        lint_scan = self._soft_scan(real_collision=[], lint_errors=1)
+        layout_scan = self._soft_scan(real_collision=[
+            {"file": "compositions/frames/05-price.html", "code": "content_overlap",
+             "selector": "#a", "container": "#b"},
+        ], lint_errors=0)
+        rolled = v._rollback_regressed_frames(
+            self.d, before_snap, after_snap, lint_scan, layout_scan, 1, self.logger
+        )
+        self.assertEqual(rolled, [])
+        with open(f5_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "<template>after</template>")
 
     def test_fatal_blockers_decline_soft_fail(self):
         cases = [
