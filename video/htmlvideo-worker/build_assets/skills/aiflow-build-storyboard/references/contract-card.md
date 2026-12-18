@@ -84,7 +84,7 @@ Body = a run of `feature_showcase` (+ `benefit_highlight` / `social_proof` inter
 | `listicle`          | parallel, co-equal items              | hook → N roughly co-equal items → wrap; rule-of-three strongest  |
 | `story-explainer`   | case study / history / cautionary tale| setup → tension → turn → resolution → lesson                     |
 
-- Scale total frame count to `duration` (~`6–8s` per frame): `~30s → 5–6` total frames (`3–4` body), `~60s → 8–10` total frames (`6–8` body), `~90s+ → 10–12` total frames (`8–10` body). Follow `## Pacing & duration budget` when inlined. Each frame has ONE clear job; when the source input is short (e.g. a single question), deepen substance with concrete decision criteria, worked contrasts/counterexamples, or step-by-step checks — never repeat filler and never invent fake statistics.
+- Scale total frame count to `duration`: `~30s → 5–6` total frames (`3–4` body), `~60s → 8–10` total frames (`6–8` body), `~90s → 10–12` total frames (`8–10` body), `>90s (180–300s) → 12–20` total frames (`~12–15s` avg per frame, hard cap `≤20s` per frame so no frame turns sluggish or overcrowded). Follow `## Pacing & duration budget` when inlined. Each frame has ONE clear job; when the source input is short (e.g. a single question), deepen substance with concrete decision criteria, worked contrasts/counterexamples, or step-by-step checks — never repeat filler and never invent fake statistics.
 - Set `arc` to the chosen structure (or `<outer> with <inner>` for a compound).
 - Register matching (`frame.md` tunes voice, not structure): warm/handmade → plain considered · bold/poster → punchy declarative · friendly/polished → direct lighter · literary/tech → thoughtful precise.
 
