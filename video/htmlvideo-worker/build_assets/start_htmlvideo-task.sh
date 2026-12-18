@@ -19,6 +19,7 @@ if [ -d "$HOME/.ssh" ]; then
 fi
 
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export PRODUCER_PAGE_NAVIGATION_TIMEOUT_MS="${PRODUCER_PAGE_NAVIGATION_TIMEOUT_MS:-60000}"
 export PATH="$HOME/.local/bin:$PATH"
 
 PYTHONPATH=/app celery -A htmlvideo_task worker -Q us_videointent_queue,us_videocreate_queue --pool=threads --concurrency=${CELERY_CONCURRENCY:-1} --loglevel=info
