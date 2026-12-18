@@ -61,3 +61,5 @@ outward icon drift; in-place two-line serif headline build; static-frame hold to
 
 **camera modifier**: push-in-with-DOF (Hook) — `multi-phase-camera` PUSH-in targeted via `coordinate-target-zoom` onto the core; the focus-falloff blur half of it is backed by `depth-of-field-blur`. Orbit finisher (Social_Proof) — slow continuous zoom-out via `multi-phase-camera` (pull-back) while satellites revolve. Scatter-drift finisher (Social_Proof end card) — none: the frame never moves; the outward drift
 is element-level.
+
+**geometry keep-out (hub + subhead clearance)**: when a central circular `[hub]` sits around `top: 40cqh` (diameter `14–22cqh`, bottom edge `47–51cqh`) with an outer orbit ring (`diameter ~34cqh`, spanning `23–57cqh`), NEVER place a closing subhead/tagline in the `48–62cqh` waist band where its upper edge collides with the hub circle or ring. Place any summary subhead cleanly outside the ring — either in the lower safe band **`top: 72–79cqh`** (strictly above the `83cqh` caption keep-out) or in the upper header band **`top <= 14cqh`**.
