@@ -55,9 +55,9 @@ class SoundCreditRule:
 @dataclass(frozen=True)
 class VideoCreateCreditRule:
     duration_credits_map: Mapping[int, int] = field(default_factory=dict)
-    default_credits: int = 99
-    min_credits: int = 99
-    # 按实际生成时长结算的递增阶梯 ((上限秒数, 对应积分), ...)；可包含前端未暴露的中间分钟档（如 240s -> 249）
+    default_credits: int = 100
+    min_credits: int = 100
+    # 按实际生成时长结算的递增阶梯 ((上限秒数, 对应积分), ...)；留空时自动复用 duration_credits_map（如含 240s -> 250）
     settle_tiers: tuple[tuple[int, int], ...] = ()
     # 档位上限容差宽限（秒）：如 60s 档允许 <= 65s 仍按 60s 档结算，避免多出 1~2s 片尾静音导致不退差价
     tier_grace_s: float = 5.0
@@ -109,21 +109,15 @@ DOMAIN_CREDITS_POLICIES: Mapping[str, DomainCreditsPolicy] = {
         sound=SoundCreditRule(credits_per_item=3),
         video_create=VideoCreateCreditRule(
             duration_credits_map={
-                30: 99,
-                60: 99,
-                120: 149,
-                180: 199,
-                300: 299,
+                30: 100,
+                60: 100,
+                120: 150,
+                180: 200,
+                240: 250,
+                300: 300,
             },
-            default_credits=99,
-            min_credits=99,
-            settle_tiers=(
-                (60, 99),
-                (120, 149),
-                (180, 199),
-                (240, 249),
-                (300, 299),
-            ),
+            default_credits=100,
+            min_credits=100,
             tier_grace_s=5.0,
         ),
         fixed_module_credits={
