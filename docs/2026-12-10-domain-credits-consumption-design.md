@@ -33,7 +33,7 @@
 | # | 审查维度 | `cm-worker` 现状 / 初版隐患 | 对齐 `caluma-userserver` 后的改造方案 |
 |---|---|---|---|
 | 1 | **策略归属与差额结算字段名对齐** | 1) `credits_config.py` 在 `uscm` 私有目录下，Worker 无法复用计费公式算实际消耗；<br>2) 初版拟定差额字段名为 `actual_credits`，与服务端契约不一致。 | 1) 下沉至公共包 `common/cmwk_common/credits_policy.py`；<br>2) `userserver_worker.py` 新增可选参数并**严格对齐服务端字段名 `actual_credits_cost`**。 |
-| 2 | **部分余额不足与 0 余额的免费配额倒挂** | `request_util.py` 先调 `validate_request` 后算积分：用户剩 `10` 分时 `subscript == ACTIVE(1)` 直接放行，随后 `generateadd` 扣 `99` 分报 `ret=21` 失败；但当用户花光剩 `0` 分（`LIMIT_EXCEEDED=101`）时，`request_util.py:149` 反而回退走每日免费次数配额并以 `credits_cost=0` 放行，导致**「剩 10 分报错用不了、剩 0 分反而能免费生成」**。 | **预估前置 + 消除订阅期混扣**：<br>1) 先算 `required_credits` 再进 `validate_request`；<br>2) 解析 `/inapi/userinfo` 的 `total_credits - used_credits`（兼容 `remaining_credits`），订阅有效期内（`ACTIVE` 或 `LIMIT_EXCEEDED`）统一走积分池，不再回退免费次数；余额 `< required_credits` 直接返回 `RetCode.SUBSCRIPTION_LIMIT_EXCEEDED (21)`。 |
+| 2 | **部分余额不足与 0 余额的免费配额倒挂** | `request_util.py` 先调 `validate_request` 后算积分：用户剩 `10` 分时 `subscript == ACTIVE(1)` 直接放行，随后 `generateadd` 扣 `100` 分报 `ret=21` 失败；但当用户花光剩 `0` 分（`LIMIT_EXCEEDED=101`）时，`request_util.py:149` 反而回退走每日免费次数配额并以 `credits_cost=0` 放行，导致**「剩 10 分报错用不了、剩 0 分反而能免费生成」**。 | **预估前置 + 消除订阅期混扣**：<br>1) 先算 `required_credits` 再进 `validate_request`；<br>2) 解析 `/inapi/userinfo` 的 `total_credits - used_credits`（兼容 `remaining_credits`），订阅有效期内（`ACTIVE` 或 `LIMIT_EXCEEDED`）统一走积分池，不再回退免费次数；余额 `< required_credits` 直接返回 `RetCode.SUBSCRIPTION_LIMIT_EXCEEDED (21)`。 |
 | 3 | **`post_generate_add` 吞错误码消息与超时悬空** | 1) `userserver_producer.py:122` 在 `ret != 0` 时将 `msg` 硬编码覆盖为 `"generateadd failed"`，丢失了服务端精确返回的 `"subscription expired"` / `"subscription limit exceeded"`；<br>2) 若服务端扣费提交成功但 HTTP 响应网络读超时，`uscm` 直接报错退出，积分被白锁 60 分钟等巡检。 | 1) 原样透传服务端返回的 `ret`、`msg` 及余额字段（`remaining_credits` 等）；<br>2) 利用服务端 `(task_id, domain)` 唯一键幂等特性，在 `post_generate_add` 遇到瞬时传输/读超时异常时用同一 `reqid` 安全重试 1 次。 |
 | 4 | **Celery `dispatch` 失败积分泄漏** | `post_generate_add` 预扣成功后（`credits_status='deducted'`），若 `dispatch(task_sig, payload)` 抛异常，`uscm_server.py` 直接返回 `RetCode.ERROR`，不通知服务端失败，用户需等 60 分钟僵尸巡检才能拿回积分。 | 统一封装 `submit_and_dispatch_task`：`dispatch` 捕获异常后立即同步调用 `update_task_status(reqid, domain, TaskStatus.FAILED, ...)` 实时触发服务端 `task_refund`，60 分钟巡检仅作进程崩溃级终极兜底。 |
 | 5 | **双端 Domain 注册表联动安全** | 服务端 `_CREDIT_DOMAIN_HANDLERS` 对未接入积分制的站点（`mogofun.com`、`aivoicelab.net`）一旦收到 `credits_cost > 0` 会直接报 `RetCode.ERROR (1)` 拒单；若上游不绑定 `domain`，其他站点登录态演进后会立刻触发拒单故障。 | `DOMAIN_CREDITS_POLICIES` 显式按站点声明 `enabled`：当前仅 `caluma.ai` 为 `enabled=True`，其余站点显式 `enabled=False`（恒返回 `0`）。新站点开积分必须遵循**「先上线服务端 Handler，再开启上游 Policy」**顺序。 |
@@ -112,7 +112,7 @@ sequenceDiagram
 | `1`（已登录） | `LIMIT_EXCEEDED (101)`（有效期内 `used >= total`） | `required_credits > 0` 时直接判定额度不足 | **否（禁止回退免费次数，消除倒挂）** | 不进入 `generateadd` | `SUBSCRIPTION_LIMIT_EXCEEDED (21)` |
 | `1`（已登录） | `ACTIVE (1)`（有效期内 `used < total`） | 比较 `remaining = total - used` 与 `required_credits` | **否（纯走订阅积分池）** | 充足时传 `required_credits`；不足时不进入 `generateadd` | 充足时 `OK (0)`（并发不足由 `generateadd` 兜底返 `21`）；预检不足直接返 `SUBSCRIPTION_LIMIT_EXCEEDED (21)` |
 
-> **关键说明**：上表确保了在有效订阅期内，无论用户剩余 `0` 积分（`LIMIT_EXCEEDED`）还是剩余 `10` 积分不够支付 `99` 积分的视频任务（`ACTIVE` 但余额不足），行为 100% 一致——均返回 `RetCode.SUBSCRIPTION_LIMIT_EXCEEDED (21)` 触发前端升级/加购弹窗，彻底消除倒挂。
+> **关键说明**：上表确保了在有效订阅期内，无论用户剩余 `0` 积分（`LIMIT_EXCEEDED`）还是剩余 `10` 积分不够支付 `100` 积分的视频任务（`ACTIVE` 但余额不足），行为 100% 一致——均返回 `RetCode.SUBSCRIPTION_LIMIT_EXCEEDED (21)` 触发前端升级/加购弹窗，彻底消除倒挂。
 
 ---
 
@@ -179,9 +179,9 @@ class SoundCreditRule:
 @dataclass(frozen=True)
 class VideoCreateCreditRule:
     duration_credits_map: Mapping[int, int] = field(default_factory=dict)
-    default_credits: int = 99
-    min_credits: int = 99
-    # 按实际生成时长结算的递增阶梯 ((上限秒数, 对应积分), ...)；可包含前端未暴露的中间分钟档（如 240s -> 249）
+    default_credits: int = 100
+    min_credits: int = 100
+    # 按实际生成时长结算的递增阶梯 ((上限秒数, 对应积分), ...)；留空时自动复用 duration_credits_map（如含 240s -> 250）
     settle_tiers: tuple[tuple[int, int], ...] = ()
     # 档位上限容差宽限（秒）：如 60s 档允许 <= 65s 仍按 60s 档结算，避免多出 1~2s 片尾静音导致不退差价
     tier_grace_s: float = 5.0
@@ -237,22 +237,15 @@ DOMAIN_CREDITS_POLICIES: Mapping[str, DomainCreditsPolicy] = {
         video_intent_credits=1,
         video_create=VideoCreateCreditRule(
             duration_credits_map={
-                30: 99,
-                60: 99,
-                120: 149,
-                180: 199,
-                300: 299,
+                30: 100,
+                60: 100,
+                120: 150,
+                180: 200,
+                240: 250,
+                300: 300,
             },
-            default_credits=99,
-            min_credits=99,
-            # 补齐 240s (4min -> 249) 中间结算档，消除 180s~300s 跨度过大导致选 5min 出 3.5min 不退差价的盲区
-            settle_tiers=(
-                (60, 99),
-                (120, 149),
-                (180, 199),
-                (240, 249),
-                (300, 299),
-            ),
+            default_credits=100,
+            min_credits=100,
             tier_grace_s=5.0,
         ),
         fixed_module_credits={
@@ -495,7 +488,7 @@ if domain == "caluma.ai":
 
 | # | 初版建议点 | 代码走查后的修正与补充 |
 |---|---|---|
-| 1 | 直接按前端 4 个价格档位（`60/120/180/300`）做阶梯退差 | **补齐 `240s -> 249` 中间结算档**：`caluma.ai` 定价规律在 `>= 60s` 区间本质为「首分钟 `99` 分 + 此后每分钟 `+50` 分」，前端仅隐藏了 4 分钟选项。若结算直接从 `180s(199)` 跳到 `300s(299)`，用户选 `300s` 实际出 `205s`（少 1 分 35 秒）将 1 分不退。在 `settle_tiers` 中显式配置 `((60, 99), (120, 149), (180, 199), (240, 249), (300, 299))` + `tier_grace_s = 5.0s`，既保证账单全是整档数字，又消除了 3~5 分钟的大跨度盲区；同时放弃「按秒线性退差」，避免 90% 正常达标视频（如选 120s 出 117s）产生 1~2 分的碎额 `task_settle_diff` 流水噪音。 |
+| 1 | 直接按前端 4 个价格档位（`60/120/180/300`）做阶梯退差 | **补齐 `240s -> 250` 中间结算档**：`caluma.ai` 定价规律在 `>= 60s` 区间本质为「首分钟 `100` 分 + 此后每分钟 `+50` 分」，前端仅隐藏了 4 分钟选项。若结算直接从 `180s(200)` 跳到 `300s(300)`，用户选 `300s` 实际出 `205s`（少 1 分 35 秒）将 1 分不退。在 `duration_credits_map` 中统一配置 `{30: 100, 60: 100, 120: 150, 180: 200, 240: 250, 300: 300}`（`settle_tiers` 留空自动复用）+ `tier_grace_s = 5.0s`，既保证单源维护与账单全是整档数字，又消除了 3~5 分钟的大跨度盲区；同时放弃「按秒线性退差」，避免 90% 正常达标视频（如选 120s 出 117s）产生 1~2 分的碎额 `task_settle_diff` 流水噪音。 |
 | 2 | 每次完成都在 `SyncJob` 上携带 `actual_credits_cost` | **仅在真正触发降档（`tier_credits < estimated`）时才传 `actual_credits_cost`，无差额时返回 `None`**：绝大多数正常达标任务无需退差价，不传该字段可让 `caluma-userserver` 在 `/inapi/updatetask(complete)` 时只做 `generate_records` 单表状态更新（`deducted -> settled`），免去对 `caluma_users` 表的 `SELECT ... FOR UPDATE` 行锁竞争。 |
 | 3 | 使用 `ffprobe` 探测 MP4 时长 | **环境已核实 + 增加文件存在性与非有限浮点数校验**：`htmlframes-image:0.1` 基础镜像及 HyperFrames 已内置 `ffprobe`（`test_step_render.py` 已在使用）。补充：① 在探测前先校验 `os.path.isfile(output_path) and os.path.getsize(output_path) > 0`（修补 `htmlvideo_task.py:348` 仅判断字符串非空的疏漏）；② 过滤 `"N/A"`、`NaN`、`Inf` 及 `<= 0` 返回值，任何探测异常只记 `WARNING` 并降级为 `None`（按预扣全额核销），绝不阻塞成品交付。 |
 | 4 | `file_delivery.py` 的 QUIC 降级 `rsync` 链路兼容性 | **已核实兼容**：`deliver_job` 在 QUIC 失败降级 `rsync` 时使用 `dataclasses.replace(job, proxies=..., transport="rsync")`，在 `SyncJob` 新增带默认值的 `actual_credits_cost: Optional[int] = None` 后，降级副本与 `complete_sync_job` 均天然保留该字段，且不影响现有单元测试。 |
@@ -505,13 +498,13 @@ if domain == "caluma.ai":
 
 | 用户所选档位 (`target_duration`) | 预扣积分 (`estimated`) | 实际 MP4 时长 (`actual_duration_s`) | 命中结算档位 | 上报 `actual_credits_cost` | 服务端退还差额 (`task_settle_diff`) |
 |---|---|---|---|---|---|
-| `30s` 或 `60s` | `99` | 任意（如 `28s` / `58s`） | `<= 65s` → `99`（起步保底） | `None`（无差额不传） | `0`（直接 `settled`） |
-| `120s` | `149` | `114.0s` 或 `123.5s` | `65s < d <= 125s` → `149` | `None`（达标/略超只退不补） | `0`（直接 `settled`） |
-| `120s` | `149` | `63.2s`（含 5s 宽限内） | `<= 65s` → `99` | `99` | **`+50`**（实扣 `99`） |
-| `180s` | `199` | `121.0s` | `65s < d <= 125s` → `149` | `149` | **`+50`**（实扣 `149`） |
-| `180s` | `199` | `54.0s` | `<= 65s` → `99` | `99` | **`+100`**（实扣 `99`） |
-| `300s` | `299` | `205.0s`（3 分 25 秒） | `185s < d <= 245s` → `249`（4min 中间档） | `249` | **`+50`**（实扣 `249`） |
-| `300s` | `299` | `118.0s` | `65s < d <= 125s` → `149` | `149` | **`+150`**（实扣 `149`） |
+| `30s` 或 `60s` | `100` | 任意（如 `28s` / `58s`） | `<= 65s` → `100`（起步保底） | `None`（无差额不传） | `0`（直接 `settled`） |
+| `120s` | `150` | `114.0s` 或 `123.5s` | `65s < d <= 125s` → `150` | `None`（达标/略超只退不补） | `0`（直接 `settled`） |
+| `120s` | `150` | `63.2s`（含 5s 宽限内） | `<= 65s` → `100` | `100` | **`+50`**（实扣 `100`） |
+| `180s` | `200` | `121.0s` | `65s < d <= 125s` → `150` | `150` | **`+50`**（实扣 `150`） |
+| `180s` | `200` | `54.0s` | `<= 65s` → `100` | `100` | **`+100`**（实扣 `100`） |
+| `300s` | `300` | `205.0s`（3 分 25 秒） | `185s < d <= 245s` → `250`（4min 中间档） | `250` | **`+50`**（实扣 `250`） |
+| `300s` | `300` | `118.0s` | `65s < d <= 125s` → `150` | `150` | **`+150`**（实扣 `150`） |
 
 #### 4. `htmlvideo-worker` 具体代码改动清单
 
@@ -610,13 +603,13 @@ if domain == "caluma.ai":
 - [ ] **Domain 隔离**：`caluma.ai` 订阅用户按该站策略表准确计算积分；`mogofun.com` / `aivoicelab.net` 请求算得 `credits_cost == 0`，不会触发 `caluma-userserver` 的未注册积分站点拒单（`ret=1`）。
 - [ ] **Domain 清洗**：请求体传入 `" Caluma.AI "` 或 `"www.caluma.ai"`，经 `normalize_domain` 后落库 `generate_records.domain` 与 Celery `payload["domain"]` 均为 `"caluma.ai"`。
 - [ ] **计费参数完整性**：`/api/gensound` 传入 `num=3` 时预扣 `3 * 3 = 9` 积分（且无 `NameError`）；`/api/transcribe` 内部账号 `email="video_tts_transcribe"` 不扣积分、不报 Cookie 登录失效。
-- [ ] **消除余额不足倒挂**：有效订阅用户当 `total_credits=100, used_credits=90`（剩 10 分）与 `used_credits=100`（剩 0 分）请求 99 分视频任务时，均稳定返回 `ret=21, msg="subscription limit exceeded"`，不会发生剩 0 分走免费额度白嫖、剩 10 分报错的倒挂。
-- [ ] **并发防超扣与错误透传**：剩余 100 积分的用户并发提交 2 个 99 积分任务，1 个成功预扣（`ret=0`），另 1 个被服务端 `FOR UPDATE` 行锁拦截返回 `ret=21`，且 `uscm` 原样透传服务端 `ret=21` 与 `msg`。
+- [ ] **消除余额不足倒挂**：有效订阅用户当 `total_credits=100, used_credits=90`（剩 10 分）与 `used_credits=100`（剩 0 分）请求 100 分视频任务时，均稳定返回 `ret=21, msg="subscription limit exceeded"`，不会发生剩 0 分走免费额度白嫖、剩 10 分报错的倒挂。
+- [ ] **并发防超扣与错误透传**：剩余 100 积分的用户并发提交 2 个 100 积分任务，1 个成功预扣（`ret=0`），另 1 个被服务端 `FOR UPDATE` 行锁拦截返回 `ret=21`，且 `uscm` 原样透传服务端 `ret=21` 与 `msg`。
 - [ ] **超时幂等重放**：模拟 `/inapi/generateadd` 首次响应读超时触发 `post_generate_add` 同 `task_id` 重试，服务端命中 `uk_generate_taskid_domain` 幂等返回成功，`caluma_users.used_credits` 与 `caluma_credit_ledger` 仅扣减 1 次。
 - [ ] **Broker 投递失败即时退分**：模拟 Redis 不可用导致 `dispatch` 抛异常，`uscm` 自动调 `/inapi/updatetask(failed)`，`generate_records.credits_status` 立即变为 `refunded`，用户余额即时恢复。
 - [ ] **完成核销、差额退还与跨周期保护**：Worker 上报 `complete` 后状态变为 `settled`（传 `actual_credits_cost < credits_cost` 时自动退差价并记 `task_settle_diff`，且同样遵守先锁 `caluma_users` 后锁 `generate_records` 及 `credits_cycle_firstday` 同周期校验）；Worker 上报 `failed` 后同周期退分为 `refunded`，跨过期重订周期记为 `refund_skipped` 不污染新周期额度。
 - [ ] **视频按实际时长退差价准确性**：
-  - 用户选 `180s`（预扣 `199`）实际渲染 `62s`（5s 宽限内）→ 上报 `actual_credits_cost=99`，服务端退还 `100` 积分；
-  - 用户选 `300s`（预扣 `299`）实际渲染 `205s` → 命中 `240s` 中间档上报 `actual_credits_cost=249`，服务端退还 `50` 积分；
-  - 用户选 `120s`（预扣 `149`）实际渲染 `115s` 或 `123s` → 达标无差额，`actual_credits_cost=None`（不传该字段），服务端不产生碎额 `task_settle_diff` 流水；
+  - 用户选 `180s`（预扣 `200`）实际渲染 `62s`（5s 宽限内）→ 上报 `actual_credits_cost=100`，服务端退还 `100` 积分；
+  - 用户选 `300s`（预扣 `300`）实际渲染 `205s` → 命中 `240s` 中间档上报 `actual_credits_cost=250`，服务端退还 `50` 积分；
+  - 用户选 `120s`（预扣 `150`）实际渲染 `115s` 或 `123s` → 达标无差额，`actual_credits_cost=None`（不传该字段），服务端不产生碎额 `task_settle_diff` 流水；
   - `ffprobe` 不可用或探测异常时，安全降级按预扣额核销，不影响视频正常同步与 `complete` 交付。
