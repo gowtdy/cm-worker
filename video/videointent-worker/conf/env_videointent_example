@@ -1,0 +1,31 @@
+# videointent-worker 独立环境变量模板
+# 建议放置于宿主机：/home/aigc/data/env/.env_videointent
+# 注意：RabbitMQ 与 UserServer 配置仍由公共 /home/aigc/data/env/.env_usmqdb 提供
+
+# Claude Code / LLM 网关配置（可与 videocreate 使用独立 Token 池或更低延迟模型）
+ANTHROPIC_AUTH_TOKEN=
+ANTHROPIC_BASE_URL=https://qianfan.baidubce.com/anthropic/tokenplan/personal
+ANTHROPIC_MODEL=deepseek-v4-pro
+ANTHROPIC_DEFAULT_OPUS_MODEL=deepseek-v4-pro
+ANTHROPIC_DEFAULT_SONNET_MODEL=deepseek-v4-pro
+ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-v4-pro
+CLAUDE_CODE_SUBAGENT_MODEL=deepseek-v4-pro
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000
+
+# intent 阶段 Claude CLI profile 覆盖（可选；默认 medium / 12000 / max_turns=4 / timeout=1800）
+# HTMLVIDEO_CLAUDE_INTENT_EFFORT=medium
+# HTMLVIDEO_CLAUDE_INTENT_THINKING_TOKENS=12000
+# HTMLVIDEO_CLAUDE_INTENT_MAX_OUTPUT_TOKENS=12000
+# HTMLVIDEO_CLAUDE_INTENT_MAX_TURNS=4
+# HTMLVIDEO_CLAUDE_INTENT_TIMEOUT=1800
+# HTMLVIDEO_CLAUDE_INTENT_MODEL=
+
+# source="upload" 文件读取：本地 /app/data/uploads 未命中时回退到此 Nginx 拉取
+# 异机独立部署时请填该节点可达的内网/公网 URL（支持带 http:// 或 https:// 前缀）
+LOCAL_NGINX_HOST=192.168.3.9
+HTMLVIDEO_UPLOAD_FETCH_TIMEOUT=15
+
+# 调试抓包开关（默认关闭以节省磁盘 IO）
+# HTMLVIDEO_CLAUDE_DEBUG_REQUEST=0
