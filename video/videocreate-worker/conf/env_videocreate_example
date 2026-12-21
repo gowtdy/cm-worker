@@ -4,9 +4,6 @@
 #   - RabbitMQ / UserServer：/home/aigc/data/env/.env_usmqdb
 #   - 模型密钥与 LLM 网关：  /home/aigc/data/env/.env_modelkey（参考 conf/env_modelkey_example）
 
-# 手动在容器内执行 claude 时的默认 effort 档位（run_claude 会按阶段覆盖）
-CLAUDE_CODE_EFFORT_LEVEL=high
-
 # Per-skill Claude CLI profiles（可选覆盖，详见 build_assets/docs/claude-cli-skill-profiles.md）
 # HTMLVIDEO_CLAUDE_STORYBOARD_EFFORT=high
 # HTMLVIDEO_CLAUDE_STORYBOARD_THINKING_TOKENS=16000
