@@ -1,0 +1,15 @@
+# 公共模型密钥与 LLM 网关配置模板（videointent-worker 与 videocreate-worker 共用）
+# 建议放置于宿主机：/home/aigc/data/env/.env_modelkey
+# 如单个服务需覆盖特定模型或独立限流池，可在各自的 .env_videointent / .env_videocreate 中覆盖
+
+# Claude Code / Anthropic 协议网关配置
+ANTHROPIC_AUTH_TOKEN=
+ANTHROPIC_BASE_URL=https://qianfan.baidubce.com/anthropic/tokenplan/personal
+ANTHROPIC_MODEL=deepseek-v4-pro
+ANTHROPIC_DEFAULT_OPUS_MODEL=deepseek-v4-pro
+ANTHROPIC_DEFAULT_SONNET_MODEL=deepseek-v4-pro
+ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-v4-pro
+CLAUDE_CODE_SUBAGENT_MODEL=deepseek-v4-pro
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000
