@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
 BUILD_REGION="${BUILD_REGION:-${1:-cn}}"
-BASE_IMAGE="${BASE_IMAGE:-python-image:0.4}"
+BASE_IMAGE="${BASE_IMAGE:-python-image:0.5}"
 IMAGE_TAG="${IMAGE_TAG:-videointent-worker-image:0.1}"
 
 if [ -x "$SCRIPT_DIR/../../common/sync_cmwk_common.sh" ]; then
