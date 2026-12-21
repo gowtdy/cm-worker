@@ -23,8 +23,12 @@ RUN mkdir -p /app/.claude/skills \
 RUN mkdir -p /root/.gemini/antigravity-cli
 COPY conf/agy_settings.json /root/.gemini/antigravity-cli/settings.json
 
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
 ENV PATH="/home/aigc/.local/bin:$PATH"
 
 WORKDIR /app
 
+ENTRYPOINT ["/entrypoint.sh"]
 CMD ["./start_videocreate-task.sh"]
