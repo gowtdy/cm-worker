@@ -60,6 +60,9 @@ class VideoCreateWorkerAuditTest(unittest.TestCase):
         self.assertIn("ANTHROPIC_AUTH_TOKEN=", modelkey_example)
         self.assertNotIn("ANTHROPIC_AUTH_TOKEN=", create_example)
         self.assertIn("MAIN_SERVER_HOST=", create_example)
+        self.assertIn("MAIN_SERVER_PORT=", create_example)
+        self.assertIn("LOCAL_NGINX_HOST=", create_example)
+        self.assertIn("LOCAL_NGINX_PORT=", create_example)
 
         start_sh = (BUILD_ASSETS_DIR / "start_videocreate-task.sh").read_text(encoding="utf-8")
         self.assertIn("-A videocreate_task worker", start_sh)
