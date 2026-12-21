@@ -1,19 +1,11 @@
-# videocreate-worker 独立环境变量模板
+# videocreate-worker 专属环境变量模板（仅保留 create 渲染流水线所需配置）
 # 建议放置于宿主机：/home/aigc/data/env/.env_videocreate
-# 注意：RabbitMQ 与 UserServer 配置仍由公共 /home/aigc/data/env/.env_usmqdb 提供
+# 公共配置说明：
+#   - RabbitMQ / UserServer：/home/aigc/data/env/.env_usmqdb
+#   - 模型密钥与 LLM 网关：  /home/aigc/data/env/.env_modelkey（参考 conf/env_modelkey_example）
 
-# Claude Code / LLM 网关配置
-ANTHROPIC_AUTH_TOKEN=
-ANTHROPIC_BASE_URL=https://qianfan.baidubce.com/anthropic/tokenplan/personal
-ANTHROPIC_MODEL=deepseek-v4-pro
-ANTHROPIC_DEFAULT_OPUS_MODEL=deepseek-v4-pro
-ANTHROPIC_DEFAULT_SONNET_MODEL=deepseek-v4-pro
-ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-v4-pro
-CLAUDE_CODE_SUBAGENT_MODEL=deepseek-v4-pro
+# 手动在容器内执行 claude 时的默认 effort 档位（run_claude 会按阶段覆盖）
 CLAUDE_CODE_EFFORT_LEVEL=high
-CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1
-CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000
 
 # Per-skill Claude CLI profiles（可选覆盖，详见 build_assets/docs/claude-cli-skill-profiles.md）
 # HTMLVIDEO_CLAUDE_STORYBOARD_EFFORT=high
@@ -37,7 +29,7 @@ CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000
 # HTMLVIDEO_FRAME_HTML_SKELETON=0
 # HTMLVIDEO_FRAME_PACKETS_DISPATCH_VER=1
 
-# TTS / Caluma 主服务与远端同步目录配置
+# TTS / Caluma 主服务与远端成片同步配置
 MAIN_SERVER_HOST=192.168.3.12
 MAIN_SERVER_PORT=4100
 # REMOTE_HTMLVIDEO_SAVE_DIR=/home/aigc/data/aioutput/video

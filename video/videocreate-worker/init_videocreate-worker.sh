@@ -26,9 +26,14 @@ sudo chown -R aigc:aigc /home/aigc/data/agent/gemini/antigravity-cli
 sudo chmod -R 755 /home/aigc/data/agent/gemini/antigravity-cli
 cp conf/agy_settings.json /home/aigc/data/agent/gemini/antigravity-cli/settings.json
 
+if [ ! -f /home/aigc/data/env/.env_modelkey ]; then
+  echo "HINT: /home/aigc/data/env/.env_modelkey not found yet."
+  echo "      Please create it from conf/env_modelkey_example (shared model keys)."
+fi
+
 if [ ! -f /home/aigc/data/env/.env_videocreate ]; then
   echo "HINT: /home/aigc/data/env/.env_videocreate not found yet."
-  echo "      Please create it from conf/env_videocreate_example (or copy from .env_htmlvideo)."
+  echo "      Please create it from conf/env_videocreate_example."
 fi
 
 echo "videocreate-worker host directory setup completed!"

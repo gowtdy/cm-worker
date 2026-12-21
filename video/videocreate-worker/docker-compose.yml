@@ -31,6 +31,7 @@ services:
       - HTMLVIDEO_VERIFY_FIX_ROUNDS=3
     env_file:
       - /home/aigc/data/env/.env_usmqdb
+      - ${MODELKEY_ENV_FILE:-/home/aigc/data/env/.env_modelkey}
       - ${VIDEOCREATE_ENV_FILE:-/home/aigc/data/env/.env_videocreate}
     volumes:
       - /etc/localtime:/etc/localtime:ro

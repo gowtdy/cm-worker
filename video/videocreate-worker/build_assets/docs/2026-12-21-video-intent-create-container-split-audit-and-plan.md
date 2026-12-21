@@ -437,7 +437,8 @@ services:
       - CELERY_PREFETCH_MULTIPLIER=1
     env_file:
       - /home/aigc/data/env/.env_usmqdb
-      - /home/aigc/data/env/.env_videointent
+      - ${MODELKEY_ENV_FILE:-/home/aigc/data/env/.env_modelkey}
+      - ${VIDEOINTENT_ENV_FILE:-/home/aigc/data/env/.env_videointent}
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - /etc/timezone:/etc/timezone:ro
@@ -484,7 +485,8 @@ services:
       - HTMLVIDEO_VERIFY_FIX_ROUNDS=3
     env_file:
       - /home/aigc/data/env/.env_usmqdb
-      - /home/aigc/data/env/.env_videocreate
+      - ${MODELKEY_ENV_FILE:-/home/aigc/data/env/.env_modelkey}
+      - ${VIDEOCREATE_ENV_FILE:-/home/aigc/data/env/.env_videocreate}
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - /etc/timezone:/etc/timezone:ro
@@ -502,21 +504,21 @@ services:
       - "host.docker.internal:host-gateway"
 ```
 
-#### 3) 环境变量拆分审计对照表
+#### 3) 环境变量三层拆分审计对照表（`.env_usmqdb` + `.env_modelkey` + 各自专属 `.env`）
 
-| 环境变量组 | `.env_usmqdb` (共用) | `.env_videointent` (`intent` 容器) | `.env_videocreate` (`create` 容器) |
-| :--- | :---: | :---: | :---: |
-| `US_RABBITMQ_{HOST,PORT,USER,PASS}` | ✅ | 继承 `.env_usmqdb` | 继承 `.env_usmqdb` |
-| `US_COMMON_USERSERVER_{HOST,PORT}` + 内部鉴权密钥 | ✅ | 继承 `.env_usmqdb` | 继承 `.env_usmqdb` |
-| `ANTHROPIC_{AUTH_TOKEN,BASE_URL,MODEL,DEFAULT_*_MODEL}` | - | ✅（可独立切更快/更便宜模型！） | ✅ |
-| `CLAUDE_CODE_*` 全局开关 | - | ✅ | ✅ |
-| `HTMLVIDEO_CLAUDE_INTENT_*` | - | ✅ | ❌ 无需 |
-| `HTMLVIDEO_CLAUDE_{STORYBOARD,VISUAL,FRAME_HTML,REPAIR,VERIFY}_*` | - | ❌ 无需 | ✅ |
-| `LOCAL_NGINX_HOST` / `HTMLVIDEO_UPLOADS_DIR` | - | ✅（upload 文档读取） | ❌ 无需 |
-| `MAIN_SERVER_{HOST,PORT}` / Caluma TTS 配置 | - | ❌ 无需 | ✅ |
-| `QUIC_CLIENT_{HOST,PORT}` / `FILE_SYNC_TRANSPORT` / `REMOTE_HTMLVIDEO_SAVE_DIR` | - | ❌ 无需 | ✅ |
+| 环境变量组 | `.env_usmqdb` (公共基建) | `.env_modelkey` (公共模型密钥) | `.env_videointent` (`intent` 专属) | `.env_videocreate` (`create` 专属) |
+| :--- | :---: | :---: | :---: | :---: |
+| `US_RABBITMQ_{HOST,PORT,USER,PASS}` | ✅ | - | 继承 | 继承 |
+| `US_COMMON_USERSERVER_{HOST,PORT}` + 内部鉴权密钥 | ✅ | - | 继承 | 继承 |
+| `ANTHROPIC_{AUTH_TOKEN,BASE_URL,MODEL,DEFAULT_*_MODEL}` | - | ✅ | 继承（可按需局部覆盖） | 继承（可按需局部覆盖） |
+| `CLAUDE_CODE_{SUBAGENT_MODEL,DISABLE_*,MAX_CONTEXT_TOKENS}` | - | ✅ | 继承 | 继承 |
+| `HTMLVIDEO_CLAUDE_INTENT_*` | - | - | ✅ | ❌ 无需 |
+| `LOCAL_NGINX_HOST` / `HTMLVIDEO_UPLOAD_FETCH_TIMEOUT` | - | - | ✅（upload 文档读取） | ❌ 无需 |
+| `CLAUDE_CODE_EFFORT_LEVEL` / `HTMLVIDEO_CLAUDE_{STORYBOARD,VISUAL*,FRAME_HTML,REPAIR,VERIFY}_*` | - | - | ❌ 无需 | ✅ |
+| `MAIN_SERVER_{HOST,PORT}` / Caluma TTS 配置 | - | - | ❌ 无需 | ✅ |
+| `QUIC_CLIENT_{HOST,PORT}` / `FILE_SYNC_TRANSPORT` / `REMOTE_HTMLVIDEO_SAVE_DIR` | - | - | ❌ 无需 | ✅ |
 
-> **重要架构红利**：拆分 `.env_videointent` 与 `.env_videocreate` 后，`videointent-worker` 与 `videocreate-worker` **可以独立配置不同的 LLM 网关、Token 池甚至不同模型**（例如 `intent` 使用极低延迟网关或独立限流池，彻底避免 `create` 阶段 8 帧并发 fan-out 打满同一 API Key 的 RPM/TPM 配额而拖慢前端 `intent` 响应！）。
+> **优先级说明**：Compose 按 `.env_usmqdb` → `.env_modelkey` → `.env_videointent` / `.env_videocreate` 顺序加载。平时统一在 `.env_modelkey` 轮换一次密钥即双边生效；若未来需要给 `intent` 单独切独立限流池或低延迟模型，只需在 `.env_videointent` 中覆盖相应键即可，无需改 Compose。
 
 ---
 
