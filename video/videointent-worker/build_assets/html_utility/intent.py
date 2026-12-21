@@ -114,9 +114,17 @@ def _read_upload_raw_bytes(uri: str, logger: logging.Logger) -> tuple[bytes, str
                 return f.read(), ext
 
     nginx_host = (os.environ.get("LOCAL_NGINX_HOST") or "").strip()
+    nginx_port = (os.environ.get("LOCAL_NGINX_PORT") or "").strip()
     if nginx_host:
-        base = nginx_host if nginx_host.startswith(("http://", "https://")) else f"http://{nginx_host}"
-        url = f"{base.rstrip('/')}{uri_clean}"
+        if nginx_host.startswith(("http://", "https://")):
+            base = nginx_host.rstrip("/")
+        else:
+            host_clean = nginx_host.rstrip("/")
+            if nginx_port and ":" not in host_clean:
+                base = f"http://{host_clean}:{nginx_port}"
+            else:
+                base = f"http://{host_clean}"
+        url = f"{base}{uri_clean}"
         timeout_raw = (os.environ.get("HTMLVIDEO_UPLOAD_FETCH_TIMEOUT") or "15").strip()
         try:
             fetch_timeout = max(1.0, float(timeout_raw))
@@ -141,17 +149,23 @@ def check_upload_source_config(logger: logging.Logger) -> None:
     )
     has_local_dir = os.path.isdir(uploads_dir)
     nginx_host = (os.environ.get("LOCAL_NGINX_HOST") or "").strip()
-    if has_local_dir and nginx_host:
+    nginx_port = (os.environ.get("LOCAL_NGINX_PORT") or "").strip()
+    nginx_endpoint = (
+        f"{nginx_host}:{nginx_port}"
+        if nginx_host and nginx_port and "://" not in nginx_host and ":" not in nginx_host
+        else nginx_host
+    )
+    if has_local_dir and nginx_endpoint:
         logger.info(
-            f"upload_source_config local_dir={uploads_dir} (exists) fallback_nginx={nginx_host}"
+            f"upload_source_config local_dir={uploads_dir} (exists) fallback_nginx={nginx_endpoint}"
         )
     elif has_local_dir:
         logger.info(
             f"upload_source_config local_dir={uploads_dir} (exists) fallback_nginx=<unset>"
         )
-    elif nginx_host:
+    elif nginx_endpoint:
         logger.info(
-            f"upload_source_config local_dir={uploads_dir} (absent, remote mode) fallback_nginx={nginx_host}"
+            f"upload_source_config local_dir={uploads_dir} (absent, remote mode) fallback_nginx={nginx_endpoint}"
         )
     else:
         logger.warning(

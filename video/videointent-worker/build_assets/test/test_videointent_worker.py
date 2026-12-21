@@ -78,7 +78,8 @@ class VideoIntentWorkerAuditTest(unittest.TestCase):
         intent_example = (SERVICE_ROOT / "conf" / "env_videointent_example").read_text(encoding="utf-8")
         self.assertIn("ANTHROPIC_AUTH_TOKEN=", modelkey_example)
         self.assertNotIn("ANTHROPIC_AUTH_TOKEN=", intent_example)
-        self.assertIn("LOCAL_NGINX_HOST=", intent_example)
+        self.assertNotIn("MAIN_SERVER_HOST=", intent_example)
+        self.assertNotIn("LOCAL_NGINX_HOST=", intent_example)
 
         start_sh = (BUILD_ASSETS_DIR / "start_videointent-task.sh").read_text(encoding="utf-8")
         self.assertIn("-A videointent_task worker", start_sh)
@@ -146,7 +147,20 @@ print(json.dumps({
         with tempfile.TemporaryDirectory() as empty_dir, \
              mock.patch.dict(os.environ, {
                  "HTMLVIDEO_UPLOADS_DIR": empty_dir,
+                 "LOCAL_NGINX_HOST": "192.168.3.9",
+                 "LOCAL_NGINX_PORT": "7089",
+                 "HTMLVIDEO_UPLOAD_FETCH_TIMEOUT": "18",
+             }, clear=False), \
+             mock.patch("html_utility.intent.urllib.request.urlopen", return_value=fake_resp) as m_open:
+            text = intent_mod.load_upload_content("/uploads/2026/a.txt", logger=mock.MagicMock())
+            self.assertEqual(text, "remote text payload")
+            m_open.assert_called_once_with("http://192.168.3.9:7089/uploads/2026/a.txt", timeout=18.0)
+
+        with tempfile.TemporaryDirectory() as empty_dir, \
+             mock.patch.dict(os.environ, {
+                 "HTMLVIDEO_UPLOADS_DIR": empty_dir,
                  "LOCAL_NGINX_HOST": "https://files.example.com",
+                 "LOCAL_NGINX_PORT": "7089",
                  "HTMLVIDEO_UPLOAD_FETCH_TIMEOUT": "18",
              }, clear=False), \
              mock.patch("html_utility.intent.urllib.request.urlopen", return_value=fake_resp) as m_open:

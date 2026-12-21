@@ -12,10 +12,5 @@
 # HTMLVIDEO_CLAUDE_INTENT_TIMEOUT=1800
 # HTMLVIDEO_CLAUDE_INTENT_MODEL=
 
-# source="upload" 文件读取：本地 /app/data/uploads 未命中时回退到此 Nginx 拉取
-# 异机独立部署时请填该节点可达的内网/公网 URL（支持带 http:// 或 https:// 前缀）
-LOCAL_NGINX_HOST=192.168.3.9
-HTMLVIDEO_UPLOAD_FETCH_TIMEOUT=15
-
 # 调试抓包开关（默认关闭以节省磁盘 IO）
 # HTMLVIDEO_CLAUDE_DEBUG_REQUEST=0
