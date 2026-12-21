@@ -1,21 +1,26 @@
 #!/bin/sh
 set -e
 
-if [ -d /mnt/ssh-keys ]; then
-  RUNTIME_HOME="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"
-  if [ -n "$RUNTIME_HOME" ]; then
-    mkdir -p "$RUNTIME_HOME"
-    ln -snf /mnt/ssh-keys "$RUNTIME_HOME/.ssh"
-  fi
+RUNTIME_HOME="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"
+if [ -d /mnt/ssh-keys ] && [ -n "$RUNTIME_HOME" ]; then
+  SSH_DIR="$RUNTIME_HOME/.ssh"
+  mkdir -p "$RUNTIME_HOME"
+  rm -rf "$SSH_DIR"
+  mkdir -p "$SSH_DIR"
+  cp -r /mnt/ssh-keys/. "$SSH_DIR/" 2>/dev/null || true
 fi
 
-if [ -d "$HOME/.ssh" ]; then
-  chmod 700 "$HOME/.ssh"
-  if [ -f "$HOME/.ssh/id_rsa" ]; then
-    chmod 600 "$HOME/.ssh/id_rsa"
+SSH_DIR="${RUNTIME_HOME:-$HOME}/.ssh"
+if [ -d "$SSH_DIR" ] && [ -w "$SSH_DIR" ]; then
+  chmod 700 "$SSH_DIR"
+  if [ -f "$SSH_DIR/id_rsa" ]; then
+    chmod 600 "$SSH_DIR/id_rsa"
   fi
-  if [ -f "$HOME/.ssh/known_hosts" ]; then
-    chmod 644 "$HOME/.ssh/known_hosts"
+  if [ -f "$SSH_DIR/id_ed25519" ]; then
+    chmod 600 "$SSH_DIR/id_ed25519"
+  fi
+  if [ -f "$SSH_DIR/known_hosts" ]; then
+    chmod 644 "$SSH_DIR/known_hosts"
   fi
 fi
 

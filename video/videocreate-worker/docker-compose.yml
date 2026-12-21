@@ -40,6 +40,7 @@ services:
       - /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs/claude:/app/log/claude
       - /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs/codex:/app/log/codex
       - /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs/grok:/app/log/grok
+      - /home/aigc/data/agent/gemini:/home/aigc/.gemini
       - /home/aigc/data/agent/gemini:/root/.gemini
       - /home/aigc/data/aioutput/htmlvideos:/app/videos
       - /home/aigc/work/models/translate_models/fasttext_models:/app/models/fasttext_models
