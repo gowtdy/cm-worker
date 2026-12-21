@@ -20,6 +20,7 @@ services:
       - CELERY_PREFETCH_MULTIPLIER=1
     env_file:
       - /home/aigc/data/env/.env_usmqdb
+      - ${MODELKEY_ENV_FILE:-/home/aigc/data/env/.env_modelkey}
       - ${VIDEOINTENT_ENV_FILE:-/home/aigc/data/env/.env_videointent}
     volumes:
       - /etc/localtime:/etc/localtime:ro
