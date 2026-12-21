@@ -42,11 +42,11 @@ services:
       - /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs/grok:/app/log/grok
       - /home/aigc/data/agent/gemini:/root/.gemini
       - /home/aigc/data/aioutput/htmlvideos:/app/videos
-      - /home/aigc/work/models/translate_models/fasttext_models:/app/models/fasttext_models:ro
+      - /home/aigc/work/models/translate_models/fasttext_models:/app/models/fasttext_models
       - /home/aigc/data/ssh_control/videocreate-worker:/app/data/ssh_control
-      - /home/aigc/data/rsync/socat_rsync_proxies:/app/data/socat_rsync_proxies:ro
+      - /home/aigc/data/rsync/socat_rsync_proxies:/app/data/socat_rsync_proxies
       - /home/aigc/.ssh:/mnt/ssh-keys:ro
       # 开发机需要 sync_update_file.sh 回写源码时可取消下方注释
-      # - /home/aigc/work/aiservice/aivoice_service/cm-worker/video/videocreate-worker:/workspace/videocreate-worker
+      - /home/aigc/work/aiservice/aivoice_service/cm-worker/video/videocreate-worker:/workspace/videocreate-worker
     extra_hosts:
       - "host.docker.internal:host-gateway"
