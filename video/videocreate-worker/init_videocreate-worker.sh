@@ -4,26 +4,32 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-echo "init host directories for videocreate-worker..."
+ensure_aigc_dir() {
+  local dir="$1"
+  if mkdir -p "$dir" 2>/dev/null; then
+    chmod 755 "$dir" 2>/dev/null || true
+  else
+    sudo mkdir -p "$dir"
+    sudo chown -R aigc:aigc "$dir"
+    sudo chmod -R 755 "$dir"
+  fi
+}
 
-sudo mkdir -p /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs
-sudo mkdir -p /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs/claude
-sudo mkdir -p /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs/codex
-sudo mkdir -p /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs/grok
-sudo chown -R aigc:aigc /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs
-sudo chmod -R 755 /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs
+echo "init host directories for videocreate-worker (3 GPU workers)..."
 
-sudo mkdir -p /home/aigc/data/aioutput/htmlvideos
-sudo chown -R aigc:aigc /home/aigc/data/aioutput/htmlvideos
-sudo chmod -R 755 /home/aigc/data/aioutput/htmlvideos
+for idx in 1 2 3; do
+  LOG_DIR="/home/aigc/data/aioutput/worker-logs/videocreate-worker-${idx}-logs"
+  SSH_CTRL_DIR="/home/aigc/data/ssh_control/videocreate-worker-${idx}"
 
-sudo mkdir -p /home/aigc/data/ssh_control/videocreate-worker
-sudo chown -R aigc:aigc /home/aigc/data/ssh_control/videocreate-worker
-sudo chmod -R 755 /home/aigc/data/ssh_control/videocreate-worker
+  ensure_aigc_dir "${LOG_DIR}"
+  ensure_aigc_dir "${LOG_DIR}/claude"
+  ensure_aigc_dir "${LOG_DIR}/codex"
+  ensure_aigc_dir "${LOG_DIR}/grok"
+  ensure_aigc_dir "${SSH_CTRL_DIR}"
+done
 
-sudo mkdir -p /home/aigc/data/agent/gemini/antigravity-cli
-sudo chown -R aigc:aigc /home/aigc/data/agent/gemini/antigravity-cli
-sudo chmod -R 755 /home/aigc/data/agent/gemini/antigravity-cli
+ensure_aigc_dir /home/aigc/data/aioutput/htmlvideos
+ensure_aigc_dir /home/aigc/data/agent/gemini/antigravity-cli
 cp conf/agy_settings.json /home/aigc/data/agent/gemini/antigravity-cli/settings.json
 
 if [ ! -f /home/aigc/data/env/.env_modelkey ]; then
@@ -37,5 +43,9 @@ if [ ! -f /home/aigc/data/env/.env_videocreate ]; then
 fi
 
 echo "videocreate-worker host directory setup completed!"
-ls -la /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs
+for idx in 1 2 3; do
+  echo "--- worker-${idx} ---"
+  ls -la "/home/aigc/data/aioutput/worker-logs/videocreate-worker-${idx}-logs"
+  ls -la "/home/aigc/data/ssh_control/videocreate-worker-${idx}"
+done
 ls -la /home/aigc/data/aioutput/htmlvideos
