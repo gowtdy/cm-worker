@@ -1,16 +1,21 @@
 name: videocreate
 
+x-videocreate-common: &videocreate-common
+  image: videocreate-worker-image:0.1
+  network_mode: host
+  restart: unless-stopped
+  dns:
+    - 8.8.8.8
+    - 1.1.1.1
+    - 192.168.3.1
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
 services:
-  videocreate-worker:
-    image: videocreate-worker-image:0.1
-    hostname: videocreate-worker
-    container_name: videocreate-worker
-    network_mode: host
-    restart: unless-stopped
-    dns:
-      - 8.8.8.8
-      - 1.1.1.1
-      - 192.168.3.1
+  videocreate-worker-1:
+    <<: *videocreate-common
+    hostname: videocreate-worker-1
+    container_name: videocreate-worker-1
     deploy:
       resources:
         reservations:
@@ -19,6 +24,7 @@ services:
               device_ids: ['1']
               capabilities: [gpu]
     environment:
+      - HOSTNAME=videocreate-worker-1
       - AIGC_UID=${AIGC_UID:-1001}
       - AIGC_GID=${AIGC_GID:-1001}
       - TZ=Asia/Shanghai
@@ -31,23 +37,109 @@ services:
       - HTMLVIDEO_VERIFY_FIX_ROUNDS=3
     env_file:
       - /home/aigc/data/env/.env_usmqdb
-      - ${MODELKEY_ENV_FILE:-/home/aigc/data/env/.env_modelkey}
+      - ${MODELKEY_ENV_FILE_1:-${MODELKEY_ENV_FILE:-/home/aigc/data/env/.env_modelkey}}
       - ${VIDEOCREATE_ENV_FILE:-/home/aigc/data/env/.env_videocreate}
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - /etc/timezone:/etc/timezone:ro
-      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs:/app/log
-      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs/claude:/app/log/claude
-      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs/codex:/app/log/codex
-      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-logs/grok:/app/log/grok
+      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-1-logs:/app/log
+      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-1-logs/claude:/app/log/claude
+      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-1-logs/codex:/app/log/codex
+      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-1-logs/grok:/app/log/grok
       - /home/aigc/data/agent/gemini:/home/aigc/.gemini
       - /home/aigc/data/agent/gemini:/root/.gemini
       - /home/aigc/data/aioutput/htmlvideos:/app/videos
       - /home/aigc/work/models/translate_models/fasttext_models:/app/models/fasttext_models
-      - /home/aigc/data/ssh_control/videocreate-worker:/app/data/ssh_control
+      - /home/aigc/data/ssh_control/videocreate-worker-1:/app/data/ssh_control
       - /home/aigc/data/rsync/socat_rsync_proxies:/app/data/socat_rsync_proxies
       - /home/aigc/.ssh:/mnt/ssh-keys:ro
       # 开发机需要 sync_update_file.sh 回写源码时可取消下方注释
       - /home/aigc/work/aiservice/aivoice_service/cm-worker/video/videocreate-worker:/workspace/videocreate-worker
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+
+  videocreate-worker-2:
+    <<: *videocreate-common
+    hostname: videocreate-worker-2
+    container_name: videocreate-worker-2
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ['2']
+              capabilities: [gpu]
+    environment:
+      - HOSTNAME=videocreate-worker-2
+      - AIGC_UID=${AIGC_UID:-1001}
+      - AIGC_GID=${AIGC_GID:-1001}
+      - TZ=Asia/Shanghai
+      - FILE_SYNC_TRANSPORT=quic
+      - CELERY_CONCURRENCY=${CREATE_CELERY_CONCURRENCY:-1}
+      - CELERY_PREFETCH_MULTIPLIER=1
+      # gate repair 的尝试次数
+      - HTMLVIDEO_FRAME_VISUAL_REPAIR_ROUNDS=3
+      - HTMLVIDEO_FRAME_HTML_REPAIR_ROUNDS=3
+      - HTMLVIDEO_VERIFY_FIX_ROUNDS=3
+    env_file:
+      - /home/aigc/data/env/.env_usmqdb
+      - ${MODELKEY_ENV_FILE_2:-${MODELKEY_ENV_FILE:-/home/aigc/data/env/.env_modelkey}}
+      - ${VIDEOCREATE_ENV_FILE:-/home/aigc/data/env/.env_videocreate}
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-2-logs:/app/log
+      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-2-logs/claude:/app/log/claude
+      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-2-logs/codex:/app/log/codex
+      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-2-logs/grok:/app/log/grok
+      - /home/aigc/data/agent/gemini:/home/aigc/.gemini
+      - /home/aigc/data/agent/gemini:/root/.gemini
+      - /home/aigc/data/aioutput/htmlvideos:/app/videos
+      - /home/aigc/work/models/translate_models/fasttext_models:/app/models/fasttext_models
+      - /home/aigc/data/ssh_control/videocreate-worker-2:/app/data/ssh_control
+      - /home/aigc/data/rsync/socat_rsync_proxies:/app/data/socat_rsync_proxies
+      - /home/aigc/.ssh:/mnt/ssh-keys:ro
+      # 开发机需要 sync_update_file.sh 回写源码时可取消下方注释
+      - /home/aigc/work/aiservice/aivoice_service/cm-worker/video/videocreate-worker:/workspace/videocreate-worker
+
+  videocreate-worker-3:
+    <<: *videocreate-common
+    hostname: videocreate-worker-3
+    container_name: videocreate-worker-3
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ['3']
+              capabilities: [gpu]
+    environment:
+      - HOSTNAME=videocreate-worker-3
+      - AIGC_UID=${AIGC_UID:-1001}
+      - AIGC_GID=${AIGC_GID:-1001}
+      - TZ=Asia/Shanghai
+      - FILE_SYNC_TRANSPORT=quic
+      - CELERY_CONCURRENCY=${CREATE_CELERY_CONCURRENCY:-1}
+      - CELERY_PREFETCH_MULTIPLIER=1
+      # gate repair 的尝试次数
+      - HTMLVIDEO_FRAME_VISUAL_REPAIR_ROUNDS=3
+      - HTMLVIDEO_FRAME_HTML_REPAIR_ROUNDS=3
+      - HTMLVIDEO_VERIFY_FIX_ROUNDS=3
+    env_file:
+      - /home/aigc/data/env/.env_usmqdb
+      - ${MODELKEY_ENV_FILE_3:-${MODELKEY_ENV_FILE:-/home/aigc/data/env/.env_modelkey}}
+      - ${VIDEOCREATE_ENV_FILE:-/home/aigc/data/env/.env_videocreate}
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-3-logs:/app/log
+      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-3-logs/claude:/app/log/claude
+      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-3-logs/codex:/app/log/codex
+      - /home/aigc/data/aioutput/worker-logs/videocreate-worker-3-logs/grok:/app/log/grok
+      - /home/aigc/data/agent/gemini:/home/aigc/.gemini
+      - /home/aigc/data/agent/gemini:/root/.gemini
+      - /home/aigc/data/aioutput/htmlvideos:/app/videos
+      - /home/aigc/work/models/translate_models/fasttext_models:/app/models/fasttext_models
+      - /home/aigc/data/ssh_control/videocreate-worker-3:/app/data/ssh_control
+      - /home/aigc/data/rsync/socat_rsync_proxies:/app/data/socat_rsync_proxies
+      - /home/aigc/.ssh:/mnt/ssh-keys:ro
+      # 开发机需要 sync_update_file.sh 回写源码时可取消下方注释
+      - /home/aigc/work/aiservice/aivoice_service/cm-worker/video/videocreate-worker:/workspace/videocreate-worker
